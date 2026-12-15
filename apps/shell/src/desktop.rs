@@ -63,6 +63,8 @@ pub struct DesktopLayer {
     pub hwnd: HWND,
     /// The HMONITOR this layer covers.
     pub monitor: isize,
+    /// The monitor's Windows device name: its identity across restarts.
+    pub name: String,
     surface: Surface,
     /// The monitor in physical virtual-screen pixels.
     pub rect: RECT,
@@ -135,6 +137,7 @@ impl DesktopLayer {
         let layer = Self {
             hwnd,
             monitor,
+            name: crate::screen::monitor_name(monitor),
             surface,
             rect,
             scale,

@@ -19,7 +19,7 @@ use norbanner_theme::Palette;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::HMONITOR,
+        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO, MONITORINFOEXW},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -1192,6 +1192,36 @@ impl Drop for Screen {
 /// The HMONITOR as an isize key.
 pub fn monitor_key(monitor: HMONITOR) -> isize {
     monitor.0 as isize
+}
+
+/// The monitor's Windows device name (`\\.\DISPLAY2`). Unlike the handle,
+/// it is the same from one start to the next, so it can name where things
+/// were left. Empty when Windows does not know the monitor any more.
+pub fn monitor_name(monitor: isize) -> String {
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        szDevice: [0; 32],
+    };
+    // SAFETY: The buffer is the extended form, as its cbSize announces, and
+    // the handle is only read.
+    let found = unsafe {
+        GetMonitorInfoW(
+            HMONITOR(monitor as *mut std::ffi::c_void),
+            (&raw mut info).cast::<MONITORINFO>(),
+        )
+    };
+    if !found.as_bool() {
+        return String::new();
+    }
+    let end = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(&info.szDevice[..end])
 }
 
 #[cfg(test)]

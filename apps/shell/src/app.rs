@@ -1834,6 +1834,10 @@ impl App {
                 .icon_cells
                 .clone_from(&config.desktop.icon_cells);
             saved
+                .desktop
+                .icon_screens
+                .clone_from(&config.desktop.icon_screens);
+            saved
         }) {
             Ok(saved) => {
                 self.config.desktop.widgets = saved.desktop.widgets;
@@ -1844,6 +1848,7 @@ impl App {
                 self.config.desktop.layout_key = saved.desktop.layout_key;
                 self.config.desktop.icon_categories = saved.desktop.icon_categories;
                 self.config.desktop.icon_cells = saved.desktop.icon_cells;
+                self.config.desktop.icon_screens = saved.desktop.icon_screens;
                 self.config.theme = saved.theme;
                 self.config.dashboard.lyrics = saved.dashboard.lyrics;
                 self.config.bar.pins = saved.bar.pins;
@@ -1862,6 +1867,7 @@ impl App {
                 self.config.desktop.widgets = config.desktop.widgets;
                 self.config.desktop.icons = config.desktop.icons;
                 self.config.desktop.icon_cells = config.desktop.icon_cells;
+                self.config.desktop.icon_screens = config.desktop.icon_screens;
                 self.config.desktop.layouts = config.desktop.layouts;
                 self.config.desktop.layout_key = config.desktop.layout_key;
             }
