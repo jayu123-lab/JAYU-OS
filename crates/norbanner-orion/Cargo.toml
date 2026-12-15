@@ -1,0 +1,13 @@
+[package]
+name = "norbanner-orion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ORION Core: the local memory shared by every AI provider (SQLite)"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

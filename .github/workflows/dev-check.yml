@@ -49,11 +49,11 @@ jobs:
       - name: Lint portable crates (warnings are errors)
         run: >-
           cargo clippy --locked --all-targets
-          -p norbanner-core -p norbanner-config -p norbanner-theme
+          -p norbanner-core -p norbanner-config -p norbanner-theme -p norbanner-orion
           -- -D warnings
 
       - name: Tests of portable crates
-        run: cargo test --locked -p norbanner-core -p norbanner-config -p norbanner-theme
+        run: cargo test --locked -p norbanner-core -p norbanner-config -p norbanner-theme -p norbanner-orion -p norbanner-orion
 
       - name: Set up pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
