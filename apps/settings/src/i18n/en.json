@@ -177,12 +177,9 @@
   "saveError": "Could not save: {error}",
   "reset": "Reset everything",
   "wallpaperNames": [
-    "Space surfer",
-    "Blossom valley",
-    "Crimson shrine",
-    "Neon sunset",
-    "Pink clouds",
-    "Sky island"
+    "Purple galaxy",
+    "Volcanic realm",
+    "Jungle sanctuary"
   ],
   "barLogo": "Logo",
   "barLogoHint": "Shown at the top of the bar; a PNG without background works best.",

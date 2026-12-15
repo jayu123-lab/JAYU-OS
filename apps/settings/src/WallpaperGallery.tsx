@@ -117,8 +117,8 @@ export function WallpaperGallery({ texts, onApplied }: { texts: WallpaperTexts; 
   return <Card title={texts.wallpaperGalleryTitle}>
     <p className="wallpaper-hint">{texts.wallpaperGalleryHint}</p>
     <div className="wallpaper-grid">
-      {WALLPAPERS.map(({ id, preview }) => {
-        const name = texts.wallpaperNames[id - 1];
+      {WALLPAPERS.map(({ id, preview }, index) => {
+        const name = texts.wallpaperNames[index];
         return <button type="button" className="wallpaper-choice" key={id}
           data-wallpaper-id={id} title={name}
           aria-label={texts.wallpaperApplyLabel.replace("{name}", name)}

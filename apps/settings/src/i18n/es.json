@@ -177,12 +177,9 @@
   "saveError": "No se pudo guardar: {error}",
   "reset": "Restablecer todo",
   "wallpaperNames": [
-    "Surfista espacial",
-    "Valle de cerezos",
-    "Santuario carmesí",
-    "Atardecer neón",
-    "Nubes rosas",
-    "Isla del cielo"
+    "Galaxia púrpura",
+    "Reino volcánico",
+    "Santuario de la selva"
   ],
   "barLogo": "Logo",
   "barLogoHint": "Se ve arriba en la barra; mejor un PNG sin fondo.",

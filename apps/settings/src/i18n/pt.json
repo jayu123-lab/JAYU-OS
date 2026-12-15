@@ -177,12 +177,9 @@
   "saveError": "Não foi possível salvar: {error}",
   "reset": "Redefinir tudo",
   "wallpaperNames": [
-    "Surfista espacial",
-    "Vale das cerejeiras",
-    "Santuário carmesim",
-    "Pôr do sol neon",
-    "Nuvens rosa",
-    "Ilha do céu"
+    "Galáxia púrpura",
+    "Reino vulcânico",
+    "Santuário da selva"
   ],
   "barLogo": "Logo",
   "barLogoHint": "Aparece no topo da barra; um PNG sem fundo fica melhor.",

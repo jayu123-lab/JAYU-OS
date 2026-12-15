@@ -18,8 +18,8 @@
 - Título HTML de ajustes: `JAYU OS`.
 
 ## Pendiente (no hecho, no declarado como hecho)
-- **Actualizador:** la clave pública de minisign sigue siendo la del desarrollador original. Quitarla sin una clave nueva puede romper la inicialización del plugin en tiempo de ejecución, y no se ha podido probar. Endpoints vacíos y artefactos desactivados.
-- **Fondos de pantalla:** los seis están en el repositorio con origen y SHA-256 (`apps/settings/wallpapers/SOURCES.md`), pero no hay constancia de la licencia de cada imagen. Hay que confirmarla antes de distribuir.
+- **Actualizador:** reescrito sobre firma Ed25519 propia y `jayu123-lab/JAYU-OS`. Falta generar la clave de publicación y pegar su parte pública en `RELEASE_PUBLIC_KEY` (`docs/UPDATES.md`); hasta entonces las actualizaciones están desactivadas. La instalación real sobre una versión anterior no se ha probado.
+- **Fondos de pantalla:** la galería usa solo los tres originales autorizados por el manifiesto (`02`, `04`, `08`), a resolución completa, con miniaturas de `assets/wallpapers/previews/`. Los marcados `review` (03, 05, 06) y `blocked` (01, 07) no se incluyen en ninguna compilación. La licencia de cada imagen sigue pendiente de confirmar.
 - **ORION AI HUB:** solo diseño (`docs/ORION-AI-HUB.md`). Sin adaptadores implementados.
 - **Coste de NVIDIA NIM:** no verificado. Bloqueado como `paid` hasta confirmarlo.
 - **Autoarranque, restauración del escritorio y recuperación:** ya existen en el código heredado (tarea programada, `--restore`, proceso vigilante). No se han revisado de nuevo tras el cambio de nombre en una máquina Windows.

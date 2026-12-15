@@ -25,27 +25,29 @@ use windows::{
 };
 
 struct Wallpaper {
+    /// The number the library's manifest gives the image.
+    id: u8,
     name: &'static str,
     bytes: &'static [u8],
 }
 
 macro_rules! wallpaper {
-    ($name:literal) => {
+    ($id:literal, $name:literal) => {
         Wallpaper {
+            id: $id,
             name: $name,
-            bytes: include_bytes!(concat!("../../wallpapers/", $name)),
+            bytes: include_bytes!(concat!("../../../../assets/wallpapers/library/", $name)),
         }
     };
 }
 
-// Originals are embedded once in Settings, not downloaded or decoded at startup.
-static CATALOG: [Wallpaper; 6] = [
-    wallpaper!("desktop-01.jpg"),
-    wallpaper!("desktop-02.jpg"),
-    wallpaper!("desktop-03.jpg"),
-    wallpaper!("desktop-04.jpg"),
-    wallpaper!("desktop-05.jpg"),
-    wallpaper!("desktop-06.jpg"),
+// Only images the manifest marks "ok" for distribution. The blocked (01, 07)
+// and in-review (03, 05, 06) originals are not embedded in any build.
+// Originals are embedded once, at full resolution, not decoded at startup.
+static CATALOG: [Wallpaper; 3] = [
+    wallpaper!(2, "02_Galaxia_purpura.png"),
+    wallpaper!(4, "04_Reino_volcanico.png"),
+    wallpaper!(8, "08_Santuario_de_la_selva.png"),
 ];
 /// Image files Windows can show as a wallpaper, for one picked from disk.
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "bmp", "gif", "jfif"];
@@ -110,20 +112,21 @@ fn cache_dir() -> Result<PathBuf, String> {
 }
 
 fn entry(id: u8) -> Result<&'static Wallpaper, String> {
-    id.checked_sub(1)
-        .and_then(|index| CATALOG.get(usize::from(index)))
+    CATALOG
+        .iter()
+        .find(|asset| asset.id == id)
         .ok_or_else(|| "Unknown wallpaper".into())
 }
 
 fn selected_path(root: &Path, current: &Path) -> Option<u8> {
     CATALOG
         .iter()
-        .position(|asset| {
+        .find(|asset| {
             root.join(asset.name)
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&current.to_string_lossy())
         })
-        .map(|index| index as u8 + 1)
+        .map(|asset| asset.id)
 }
 
 /// Read-only snapshot; an empty/multi-monitor/slideshow result is not a gallery selection.
@@ -289,9 +292,9 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_every_original_decodes_with_bounded_memory() -> Result<(), String> {
         let _apartment = Apartment::new()?;
-        for id in 1..=6 {
-            let asset = entry(id)?;
-            assert_eq!(asset.name, format!("desktop-{id:02}.jpg"));
+        assert_eq!(CATALOG.len(), 3);
+        for asset in &CATALOG {
+            assert_eq!(entry(asset.id)?.name, asset.name);
             let image = norbanner_shell::imagery::decode(asset.bytes, 128, 40_000_000)
                 .ok_or("invalid packaged wallpaper")?;
             assert!(image.width <= 128 && image.height <= 128);
@@ -305,7 +308,8 @@ mod tests {
             "norbanner-wallpaper-rejected-{}",
             std::process::id()
         ));
-        for id in [0, 7, 255] {
+        // 01 and 07 are blocked, 03/05/06 await review: none may be served.
+        for id in [0, 1, 3, 5, 6, 7, 9, 255] {
             let result = apply_at(id, &root, |_| panic!("invalid ID must never reach Windows"));
             assert!(result.is_err());
         }
@@ -319,7 +323,7 @@ mod tests {
             std::process::id(),
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
-        let asset = entry(1)?;
+        let asset = entry(2)?;
         let path = materialize(asset, &root)?;
         let modified = fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
@@ -337,14 +341,14 @@ mod tests {
             fs::read(&path).map_err(|error| error.to_string())?,
             asset.bytes
         );
-        let result = apply_at(1, &root, |actual| {
+        let result = apply_at(2, &root, |actual| {
             assert_eq!(actual, path);
             Err("Windows refused the change".into())
         });
         assert_eq!(result, Err("Windows refused the change".into()));
-        assert_eq!(selected_path(&root, &path), Some(1));
+        assert_eq!(selected_path(&root, &path), Some(2));
         assert_eq!(
-            selected_path(&root, &root.join("elsewhere/desktop-01.jpg")),
+            selected_path(&root, &root.join("elsewhere").join(asset.name)),
             None
         );
         fs::remove_file(path)

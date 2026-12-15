@@ -177,12 +177,9 @@
   "saveError": "Enregistrement impossible : {error}",
   "reset": "Tout réinitialiser",
   "wallpaperNames": [
-    "Surfeur spatial",
-    "Vallée en fleurs",
-    "Sanctuaire pourpre",
-    "Coucher néon",
-    "Nuages roses",
-    "Île céleste"
+    "Galaxie pourpre",
+    "Royaume volcanique",
+    "Sanctuaire de la jungle"
   ],
   "barLogo": "Logo",
   "barLogoHint": "Affiché en haut de la barre ; un PNG sans fond rend mieux.",
