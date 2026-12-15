@@ -1089,8 +1089,9 @@ mod tests {
             r"\\.\DISPLAY2".into(),
         );
         config.desktop.widgets[0].monitor = r"\\.\DISPLAY3".into();
-        let json = serde_json::to_string(&config).unwrap();
-        let back: super::Config = serde_json::from_str(&json).unwrap();
+        // A failed round trip leaves the defaults, and the asserts below fail.
+        let json = serde_json::to_string(&config).unwrap_or_default();
+        let back: super::Config = serde_json::from_str(&json).unwrap_or_default();
         assert_eq!(back.desktop.icon_screens, config.desktop.icon_screens);
         assert_eq!(back.desktop.widgets[0].monitor, r"\\.\DISPLAY3");
     }
