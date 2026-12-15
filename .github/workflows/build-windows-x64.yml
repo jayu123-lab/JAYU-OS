@@ -1,0 +1,115 @@
+# JAYU OS — ORION Edition: build and test for Windows x64.
+#
+# Security posture:
+# - No secrets, no signing keys, no publishing: artifacts only.
+# - Permissions: read-only repository token.
+# - Third-party actions pinned to full commit SHAs (tag shown in comment).
+# - Dependencies pinned by lock files; `--locked` / `--frozen-lockfile` everywhere.
+# - Install scripts are not run (`--ignore-scripts`).
+#
+# Trigger: manual (workflow_dispatch) or push to main of this private repository.
+
+name: build-windows-x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/settings/pnpm-lock.yaml
+
+      - name: Show toolchain (rust-toolchain.toml pins 1.97.0)
+        shell: pwsh
+        run: |
+          rustup show
+          cargo --version
+
+      # The settings crate embeds ../dist at compile time (tauri::generate_context!),
+      # so the frontend must exist before any Rust check or test runs.
+      - name: Settings UI — install (no install scripts), test, build
+        working-directory: apps/settings
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm test
+          pnpm build
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Lint (warnings are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --workspace --locked
+
+      - name: Build norbanner (shell)
+        run: cargo build --release --locked -p norbanner
+
+      - name: Build norbanner-settings (Tauri app)
+        run: cargo build --release --locked -p norbanner-settings
+
+      # Bundles the NSIS installer. createUpdaterArtifacts is false in
+      # tauri.bundle.conf.json, so no signing key is needed or read.
+      - name: Build NSIS installer
+        working-directory: apps/settings
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Copy-Item ../../target/release/jayu-os.exe src-tauri/binaries/jayu-os-x86_64-pc-windows-msvc.exe -ErrorAction Stop
+          pnpm tauri build --bundles nsis --config src-tauri/tauri.bundle.conf.json
+          if ($LASTEXITCODE) { throw 'tauri build failed' }
+
+      - name: Collect executables and SHA-256 hashes
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist-out'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $files = @(
+            'target/release/jayu-os.exe',
+            'target/release/jayu-os-settings.exe'
+          )
+          $setup = Get-ChildItem 'target/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'NSIS installer not found' }
+          Copy-Item $setup.FullName (Join-Path $out 'JAYU-OS-Setup.exe')
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "missing $f" }
+            Copy-Item $f $out
+          }
+          $lines = Get-ChildItem $out -Include *.exe -Recurse | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+          Get-Content (Join-Path $out 'SHA256SUMS.txt')
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jayu-os-orion-win-x64
+          path: dist-out/
+          if-no-files-found: error
+          retention-days: 30

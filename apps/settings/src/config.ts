@@ -1,0 +1,197 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type Language = "system" | "en" | "es" | "fr" | "pt" | "zh" | "hi" | "ar" | "bn";
+export type Mode = "dark" | "light" | "system";
+export type SchemeSource = "wallpaper" | "accent" | "custom";
+export const VARIANTS = [
+  "tonalSpot", "vibrant", "expressive", "neutral", "monochrome",
+  "fidelity", "content", "rainbow", "fruitSalad",
+] as const;
+export type VariantId = typeof VARIANTS[number];
+
+export const LYRICS_ANIMATIONS = ["beautiful", "sweep", "word", "line", "fade"] as const;
+export type LyricsAnimation = typeof LYRICS_ANIMATIONS[number];
+
+export interface Entry { id: string; enabled: boolean }
+export const HOVER_EFFECTS = ["lift", "glow", "tile", "none"] as const;
+export type HoverEffect = typeof HOVER_EFFECTS[number];
+/** A widget on the desktop, as `shell.json` keeps it. */
+export interface DeskWidget {
+  kind: string; style: string; color: string; background: string; screen: number;
+  x: number; y: number; width: number; height: number;
+  text: string; parts: string[]; font: string; tilt: number; tiltY?: number; drip?: string; note?: number;
+}
+/** An arrangement of the desktop saved as a theme. */
+export interface DeskTheme {
+  name: string; widgets: DeskWidget[]; arrange: "free" | "categories"; hoverEffect: HoverEffect;
+}
+export interface Scale { scale: number }
+
+/** Mirrors `norbanner_config::Config` (`shell.json`). */
+export interface Config {
+  version: number;
+  appearance: {
+    rounding: Scale;
+    spacing: Scale;
+    padding: Scale;
+    font: { family: { sans: string; mono: string; material: string }; size: Scale };
+    animScale: number;
+    startupAnimation: boolean;
+    shutdownAnimation: boolean;
+    neonFrame?: boolean;
+    performance?: "max" | "balanced" | "visual";
+    transparency: { enabled: boolean; base: number; layers: number };
+  };
+  theme: { source: SchemeSource; sourceColor: string; mode: Mode; variant: string };
+  general: {
+    language: Language;
+    replaceTaskbar: boolean;
+    reserveSpace: boolean;
+    checkUpdates: boolean;
+    autoUpdate: boolean;
+  };
+  border: { thickness: number; rounding: number; smoothing: number };
+  bar: {
+    /** The screen edge the bar sits on. */
+    side: "left" | "right" | "top" | "bottom";
+    /** Items gathered in the middle on a glass island. */
+    centered?: boolean;
+    persistent: boolean;
+    /** Image file for the logo; empty uses JAYU OS's. */
+    logo: string;
+    showOnHover: boolean;
+    dragThreshold: number;
+    entries: Entry[];
+    statusIcons: Entry[];
+    workspaces: { shown: number; activeIndicator: boolean; showWindows: boolean; maxWindowIcons: number };
+    clock: { showIcon: boolean; showDate: boolean; showSeconds: boolean };
+    scrollActions: { workspaces: boolean; volume: boolean; brightness: boolean };
+    popouts: { activeWindow: boolean; tray: boolean; statusIcons: boolean };
+  };
+  dashboard: {
+    enabled: boolean; showOnHover: boolean; dragThreshold: number; resourceUpdateInterval: number;
+    /** The screen edge the dashboard opens from. */
+    side: "left" | "right" | "top" | "bottom";
+    /** The lyrics island, how its lyrics move, and the dashboard's size (1 = normal). */
+    lyrics: boolean; lyricsAnimation: LyricsAnimation; scale: number;
+    /** How the playing song looks: the cover filling the card, or round. */
+    mediaStyle?: "front" | "classic";
+  };
+  launcher: {
+    enabled: boolean; showOnHover: boolean; dragThreshold: number; maxShown: number;
+    /** The screen edge the launcher opens from. */
+    side: "left" | "right" | "top" | "bottom";
+    actionPrefix: string; hotkey: string; enableCalculator: boolean;
+    galleryStyle: "cinematic" | "minimal" | "neon";
+    galleryAnimation: boolean;
+    /** Settings has been opened once (its launcher button stops glowing). */
+    settingsSeen?: boolean;
+  };
+  osd: {
+    enabled: boolean; hideDelay: number; enableBrightness: boolean; enableMicrophone: boolean;
+    /** Each app's volume beside the main one. */
+    enableMixer?: boolean;
+  };
+  session: { enabled: boolean; dragThreshold: number; hotkey: string };
+  services: {
+    useTwelveHourClock: boolean; maxVolume: number; audioIncrement: number;
+    brightnessIncrement: number; weatherLocation: string; useFahrenheit: boolean;
+  };
+  paths: { wallpaperDir: string };
+  /** JAYU OS's own desktop; its widgets are arranged on the desktop itself. */
+  desktop: {
+    enabled: boolean;
+    /** Draw the wallpaper behind the desktop (off shows the real one). */
+    wallpaper?: boolean;
+    /** What an icon does under the pointer. */
+    hoverEffect?: HoverEffect;
+    /** Folders in the theme's colours instead of Windows' yellow. */
+    themedFolders?: boolean;
+    arrange?: "free" | "categories";
+    widgets?: DeskWidget[];
+    themes?: DeskTheme[];
+  };
+}
+
+/** A nested partial: only what changes is sent; objects merge on save. */
+export type Patch<T> = { [K in keyof T]?: T[K] extends unknown[] ? T[K] : T[K] extends object ? Patch<T[K]> : T[K] };
+
+/** Applies `patch` to `config` the way `norbanner_config::patch` merges it. */
+export function merge<T>(config: T, patch: Patch<T>): T {
+  const out: Record<string, unknown> = { ...(config as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+    const current = out[key];
+    out[key] = value !== null && typeof value === "object" && !Array.isArray(value)
+      && current !== null && typeof current === "object" && !Array.isArray(current)
+      ? merge(current, value as Patch<typeof current>)
+      : value;
+  }
+  return out as T;
+}
+
+export type Palette = Record<string, string>;
+
+export const loadConfig = () => invoke<Config>("get_config");
+export const defaultConfig = () => invoke<Config>("default_config");
+export const saveConfig = (patch: Patch<Config>) => invoke<Config>("set_config", { patch });
+export const schemePreview = (theme: Config["theme"]) => invoke<Palette>("scheme_preview", { theme });
+/** Windows' open dialog for an image; the path, or null when cancelled. */
+export const pickLogo = (filter: string) => invoke<string | null>("pick_logo", { filter });
+/** The same dialog, for a wallpaper. */
+export const pickImage = pickLogo;
+/** Sets an image file from the computer as the wallpaper. */
+export const applyWallpaperFile = async (path: string) => {
+  await invoke<void>("apply_wallpaper_file", { path });
+  wallpaperRequest = undefined;
+  wallpaperSelectionRequest = undefined;
+};
+/** Whether Wallpaper Engine owns the visible wallpaper. */
+export const wallpaperEngineRunning = () => invoke<boolean>("wallpaper_engine_running");
+/** Puts Windows' own desktop back (a solid colour). */
+export const clearWallpaper = async () => {
+  await invoke<void>("clear_wallpaper");
+  wallpaperRequest = undefined;
+  wallpaperSelectionRequest = undefined;
+};
+/** A data URI preview of the image at `path`, or null if it cannot be shown. */
+export const logoPreview = (path: string) => invoke<string | null>("logo_preview", { path });
+export const getAutostart = () => invoke<boolean>("get_autostart");
+export const setAutostart = (enabled: boolean) => invoke<void>("set_autostart", { enabled });
+
+export interface UpdateInfo {
+  version: string;
+  /** Release page with the notes, if the manifest has one. */
+  notes: string | null;
+}
+
+/** Resolves to the newer version available, or null when up to date. */
+export const checkUpdate = () => invoke<UpdateInfo | null>("check_update");
+export const installUpdate = () => invoke<void>("install_update");
+export const openReleaseNotes = (url: string) => invoke<void>("open_release_notes", { url });
+/** Fixed project URL, opened only when the user asks. */
+export const openRepository = () => invoke<void>("open_repository");
+/** Puts the desktop in edit mode (the shell must be running). */
+export const editDesktop = () => invoke<void>("edit_desktop");
+
+let wallpaperRequest: Promise<string | null> | undefined;
+/** One bounded native read per Settings process, including React StrictMode. */
+export const loadWallpaperPreview = () =>
+  wallpaperRequest ??= invoke<string | null>("wallpaper_preview").catch(() => null);
+/** Reads the wallpaper again next time (it may have changed outside Settings). */
+export const forgetWallpaperPreview = () => { wallpaperRequest = undefined; };
+let wallpaperSelectionRequest: Promise<number | null> | undefined;
+/** Share overlapping reads from StrictMode or quick section navigation. */
+export const loadWallpaperSelection = () => {
+  if (wallpaperSelectionRequest) return wallpaperSelectionRequest;
+  const request = invoke<number | null>("wallpaper_selection").finally(() => {
+    if (wallpaperSelectionRequest === request) wallpaperSelectionRequest = undefined;
+  });
+  wallpaperSelectionRequest = request;
+  return request;
+};
+export const applyWallpaper = async (id: number, preview: string) => {
+  await invoke<void>("apply_wallpaper", { id });
+  // Original images stay in native storage; Settings uses only the small preview.
+  wallpaperRequest = Promise.resolve(preview);
+  wallpaperSelectionRequest = undefined;
+};

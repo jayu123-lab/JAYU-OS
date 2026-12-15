@@ -1,0 +1,39 @@
+//! Windows services the shell draws: windows and apps, audio, network,
+//! power, virtual desktops, session actions and the taskbar it replaces.
+
+pub mod appbar;
+pub mod apps;
+pub mod audio_devices;
+pub mod autostart;
+pub mod bluetooth;
+pub mod brightness;
+pub mod claude_usage;
+pub mod desktop_items;
+pub mod desktops;
+pub mod icon_cache;
+pub mod icons;
+pub mod imagery;
+pub mod keyboard;
+pub mod launcher;
+pub mod log;
+pub mod mixer;
+pub mod names;
+pub mod pins;
+pub mod power;
+pub mod session;
+pub mod shell_link;
+pub mod spectrum;
+pub mod status;
+pub mod sysinfo;
+pub mod system;
+pub mod taskbar;
+pub mod tracker;
+pub mod tray_apps;
+pub mod updates;
+pub mod user;
+pub mod user_fonts;
+pub mod userassist;
+pub mod wallpaper;
+pub mod watch;
+pub mod wifi;
+pub mod workarea;
