@@ -26,15 +26,15 @@ pub fn ambient(image: &IconImage) -> IconImage {
             for y in y0..y1.min(h) {
                 for x in x0..x1.min(w) {
                     let p = (y * w + x) * 4;
-                    for c in 0..4 {
-                        sum[c] += u32::from(image.bgra[p + c]);
+                    for (c, item) in sum.iter_mut().enumerate() {
+                        *item += u32::from(image.bgra[p + c]);
                     }
                     n += 1;
                 }
             }
             let o = (sy * SIDE + sx) * 4;
-            for c in 0..4 {
-                small.bgra[o + c] = (sum[c] / n.max(1)) as u8;
+            for (c, item) in sum.iter().enumerate() {
+                small.bgra[o + c] = (*item / n.max(1)) as u8;
             }
         }
     }
