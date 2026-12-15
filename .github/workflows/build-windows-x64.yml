@@ -7,14 +7,14 @@
 # - Dependencies pinned by lock files; `--locked` / `--frozen-lockfile` everywhere.
 # - Install scripts are not run (`--ignore-scripts`).
 #
-# Trigger: manual (workflow_dispatch) or push to main of this private repository.
+# Trigger: manual (workflow_dispatch), push to main, or push to a feature/* branch.
 
 name: build-windows-x64
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
 
 permissions:
   contents: read
