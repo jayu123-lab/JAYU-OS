@@ -1,4 +1,4 @@
-# JAYU OS — ORION Edition: build and test for Windows x64.
+# JAYU OS — ORION Edition: full build and test for Windows x64.
 #
 # Security posture:
 # - No secrets, no signing keys, no publishing: artifacts only.
@@ -7,17 +7,29 @@
 # - Dependencies pinned by lock files; `--locked` / `--frozen-lockfile` everywhere.
 # - Install scripts are not run (`--ignore-scripts`).
 #
-# Trigger: manual (workflow_dispatch), push to main, or push to a feature/* branch.
+# Trigger (cost control): NOT on development branches. Development pushes run
+# `dev-check.yml` (Linux, portable crates). This workflow runs only when:
+#   - started by hand (workflow_dispatch), for the release candidate, or
+#   - a push lands on `main` (changes to documentation and assets excluded).
 
 name: build-windows-x64
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'assets/**'
+      - 'docs/**'
 
 permissions:
   contents: read
+
+# One full build per ref at a time; a newer run cancels the older one.
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -41,6 +53,11 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/settings/pnpm-lock.yaml
+
+      - name: Cache Cargo registry, git and build outputs
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: windows-x64-release
 
       - name: Show toolchain (rust-toolchain.toml pins 1.97.0)
         shell: pwsh
