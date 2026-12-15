@@ -1,4 +1,4 @@
-"""Generates the JAYU OS brand marks from scratch (no third-party artwork).
+"""Generates the JAYU OS brand marks from the owner-supplied 200 px source (assets/brand/jayu-os-source-200.png).
 
 Outputs in assets/brand/: jayu-os-1024.png, jayu-os-256.png, jayu-os.ico.
 Uses DejaVu Sans Bold (free license, bundled with most Linux distributions).

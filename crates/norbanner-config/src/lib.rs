@@ -388,7 +388,8 @@ section!(Services {
     max_volume: f32 = 1.0,
     audio_increment: f32 = 0.05,
     brightness_increment: f32 = 0.1,
-    weather_location: String = String::new(),
+    /// City searched on Open-Meteo. Málaga until the user picks another one.
+    weather_location: String = "Málaga, Spain".to_string(),
     use_fahrenheit: bool = false,
 });
 
@@ -1047,6 +1048,12 @@ mod tests {
         assert!(!config.general.check_updates);
         assert!(!config.general.auto_update);
         assert!(!config.dashboard.lyrics);
+    }
+
+    #[test]
+    fn weather_defaults_to_malaga() {
+        let config = super::Config::default();
+        assert_eq!(config.services.weather_location, "Málaga, Spain");
     }
 
     #[test]
