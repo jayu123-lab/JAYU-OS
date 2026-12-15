@@ -12,7 +12,7 @@ import { LANGUAGE_OPTIONS, resolveLanguage, textsFor, type Texts } from "./i18n"
 import { UpdateBanner } from "./UpdateBanner";
 import { WallpaperGallery } from "./WallpaperGallery";
 import { DesktopThemes } from "./DesktopThemes";
-import norbannerLogo from "./assets/norbanner-logo.png";
+import jayuLogo from "./assets/jayu-os-logo.png";
 
 export type Section = "style" | "bar" | "panels" | "look" | "general" | "about";
 /** Quick choices for the system's main colour (`theme.sourceColor`). */
@@ -304,7 +304,7 @@ export function App() {
       <Card title={t.barLogo}>
         <div className="logo-picker">
           <img className={config.bar.logo && customLogo ? "logo-preview" : "logo-preview brand-logo"}
-            src={config.bar.logo ? customLogo ?? norbannerLogo : norbannerLogo} alt="" />
+            src={config.bar.logo ? customLogo ?? jayuLogo : jayuLogo} alt="" />
           <div className="logo-text">
             <span className="row-label">{config.bar.logo ? t.logoCustom : t.logoDefault}</span>
             <span className={config.bar.logo ? "row-hint logo-path" : "row-hint"} title={config.bar.logo || undefined}>{config.bar.logo || t.barLogoHint}</span>
@@ -657,7 +657,7 @@ export function App() {
     about: <>
       <Card>
         <div className="about">
-          <img className="about-logo brand-logo" src={norbannerLogo} alt="" />
+          <img className="about-logo brand-logo" src={jayuLogo} alt="" />
           <div>
             <h2 className="about-title">JAYU OS</h2>
             <p className="about-body">{t.aboutBody}</p>
@@ -679,7 +679,7 @@ export function App() {
       data-scheme={isLightPalette(palette) ? "light" : "dark"}>
       <nav className="nav" data-tauri-drag-region>
         <div className="nav-header" data-tauri-drag-region>
-          <img className="nav-logo brand-logo" src={norbannerLogo} alt="" />
+          <img className="nav-logo brand-logo" src={jayuLogo} alt="" />
           <span className="nav-titles" data-tauri-drag-region>
             <span className="nav-title">{t.title}</span>
             <span className="nav-subtitle">{t.subtitle}</span>
