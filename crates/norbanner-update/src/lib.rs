@@ -13,7 +13,7 @@
 //! Only when all four pass may an installer be started. The network, the
 //! backup and the installation live elsewhere; this crate only decides.
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -172,6 +172,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The public key that belongs to a release seed: what the program pins.
+#[must_use]
+pub fn public_key_of(seed: &[u8; 32]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// Signs the exact bytes of a manifest with the release seed. This runs only
+/// on the machine that keeps the key: never in the repository or in CI.
+#[must_use]
+pub fn sign_manifest(seed: &[u8; 32], manifest_bytes: &[u8]) -> [u8; 64] {
+    SigningKey::from_bytes(seed).sign(manifest_bytes).to_bytes()
+}
+
 /// Checks a downloaded file against its manifest entry. Both size and hash
 /// must match; a file that fails is discarded, never run.
 pub fn verify_asset(asset: &Asset, bytes: &[u8]) -> Result<()> {
@@ -182,6 +195,76 @@ pub fn verify_asset(asset: &Asset, bytes: &[u8]) -> Result<()> {
         return Err(Error::WrongHash(asset.name.clone()));
     }
     Ok(())
+}
+
+/// The release version a tag names, such as `v0.1.88`.
+///
+/// # Errors
+/// Fails when the tag is not a stable `x.y.z` version.
+pub fn tag_version(tag: &str) -> Result<Version> {
+    Version::parse(tag)
+}
+
+/// A plain file name: no folder parts, no drive letters, nothing hidden.
+#[must_use]
+pub fn is_safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The single installer a verified manifest offers. A second installer, or a
+/// name that could point outside the download folder, is refused before any
+/// download starts.
+///
+/// # Errors
+/// Fails when the manifest offers zero or several installers, or an unsafe name.
+pub fn installer_of(manifest: &Manifest) -> Result<&Asset> {
+    let mut setups = manifest
+        .assets
+        .iter()
+        .filter(|asset| asset.name.ends_with("-setup.exe"));
+    let installer = setups
+        .next()
+        .ok_or_else(|| Error::BadManifest("it offers no installer".into()))?;
+    if setups.next().is_some() {
+        return Err(Error::BadManifest(
+            "it offers more than one installer".into(),
+        ));
+    }
+    if !is_safe_file_name(&installer.name) {
+        return Err(Error::BadManifest(format!(
+            "the installer name {} is not a plain file name",
+            installer.name
+        )));
+    }
+    Ok(installer)
+}
+
+/// The version a verified manifest offers, when it is newer than the one
+/// installed. The manifest must be for the release tag it was found under.
+///
+/// # Errors
+/// Fails when the manifest's version and the release tag disagree.
+pub fn offered_version(
+    installed: Version,
+    manifest: &Manifest,
+    tag: &str,
+) -> Result<Option<Version>> {
+    let offered = Version::parse(&manifest.version)?;
+    if tag_version(tag)? != offered {
+        return Err(Error::BadManifest(format!(
+            "it is for {} but the release is {tag}",
+            manifest.version
+        )));
+    }
+    Ok(match check(installed, Ok(Some(offered))) {
+        Check::Available(newer) => Some(newer),
+        Check::UpToDate(_) | Check::Unreachable => None,
+    })
 }
 
 #[cfg(test)]
@@ -206,6 +289,27 @@ mod tests {
         let key = test_key();
         let signature = key.sign(manifest.as_bytes()).to_bytes();
         (key.verifying_key().to_bytes(), signature)
+    }
+
+    #[test]
+    fn a_manifest_verifies_only_with_the_key_that_signed_it() {
+        let seed = [7u8; 32];
+        let other = [9u8; 32];
+        let bytes = br#"{"version":"1.2.3","channel":"stable","assets":[]}"#;
+        let signature = sign_manifest(&seed, bytes);
+        assert!(
+            Trust::pinned(public_key_of(&seed))
+                .verify_manifest(bytes, &signature)
+                .is_ok()
+        );
+        assert_eq!(
+            Trust::pinned(public_key_of(&other)).verify_manifest(bytes, &signature),
+            Err(Error::BadSignature)
+        );
+        assert_eq!(
+            Trust::unconfigured().verify_manifest(bytes, &signature),
+            Err(Error::NoPinnedKey)
+        );
     }
 
     #[test]
@@ -338,5 +442,69 @@ mod tests {
         assert_eq!(parse_public_key(&good).unwrap(), [7u8; 32]);
         assert_eq!(parse_public_key("abc"), Err(Error::BadKey));
         assert_eq!(parse_public_key(&"zz".repeat(32)), Err(Error::BadKey));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod offer_tests {
+    use super::*;
+
+    fn manifest(version: &str, names: &[&str]) -> Manifest {
+        Manifest {
+            version: version.into(),
+            channel: "stable".into(),
+            assets: names
+                .iter()
+                .map(|name| Asset {
+                    name: (*name).into(),
+                    url: format!(
+                        "https://github.com/jayu123-lab/JAYU-OS/releases/download/v{version}/{name}"
+                    ),
+                    size: 3,
+                    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        .into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_newer_manifest_for_its_own_tag_is_offered() {
+        let installed = Version::parse("0.1.87").unwrap();
+        let found = manifest("0.1.88", &["JAYU.OS_0.1.88_x64-setup.exe"]);
+        assert_eq!(
+            offered_version(installed, &found, "v0.1.88"),
+            Ok(Some(Version::parse("0.1.88").unwrap()))
+        );
+    }
+
+    #[test]
+    fn the_same_or_an_older_version_is_not_offered() {
+        let installed = Version::parse("0.1.87").unwrap();
+        let same = manifest("0.1.87", &["JAYU.OS_0.1.87_x64-setup.exe"]);
+        assert_eq!(offered_version(installed, &same, "v0.1.87"), Ok(None));
+    }
+
+    #[test]
+    fn a_manifest_for_another_tag_is_refused() {
+        let installed = Version::parse("0.1.87").unwrap();
+        let found = manifest("0.1.88", &["JAYU.OS_0.1.88_x64-setup.exe"]);
+        assert!(offered_version(installed, &found, "v0.1.90").is_err());
+    }
+
+    #[test]
+    fn exactly_one_safe_installer_is_accepted() {
+        let one = manifest("0.1.88", &["JAYU.OS_0.1.88_x64-setup.exe", "notes.txt"]);
+        assert_eq!(
+            installer_of(&one).unwrap().name,
+            "JAYU.OS_0.1.88_x64-setup.exe"
+        );
+        let two = manifest("0.1.88", &["a-setup.exe", "b-setup.exe"]);
+        assert!(installer_of(&two).is_err());
+        let none = manifest("0.1.88", &["notes.txt"]);
+        assert!(installer_of(&none).is_err());
+        let escaping = manifest("0.1.88", &["../evil-setup.exe"]);
+        assert!(installer_of(&escaping).is_err());
     }
 }
