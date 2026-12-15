@@ -1,25 +1,56 @@
-# Actualizaciones de JAYU OS — estado y procedimiento
+# JAYU OS updates
 
-## Estado actual
-- El actualizador está **desactivado**: `UPDATER_ENABLED = false` en `apps/settings/src-tauri/src/main.rs`.
-- El plugin `tauri-plugin-updater` **no está registrado**. No hay clave pública ni endpoints en `tauri.conf.json`.
-- Ninguna función llama a `app.updater()` mientras la constante sea `false`. Nada se descarga ni se instala.
-- La arquitectura (`check_update`, `install_update`, `update_in_background`) se conserva para el actualizador propio.
+Updates come only from `jayu123-lab/JAYU-OS` (GitHub Releases). Nothing is
+installed unless it is verified in this order:
 
-## Requisitos antes de activarlo
-1. Repositorio de releases propio (GitHub Releases) con su URL en `tauri.conf.json`.
-2. Par de claves de firma **generado por el propietario**, fuera del repositorio:
-   ```powershell
-   pnpm tauri signer generate -w "$env:USERPROFILE\.jayu-os\updater.key"
-   ```
-   La contraseña la elige el propietario. La clave privada nunca va al código fuente, al ZIP ni al repositorio.
-3. Clave pública en `plugins.updater.pubkey`, y el plugin registrado de nuevo en `main.rs`.
-4. La clave privada, si se usa CI, va como secreto del repositorio privado (`TAURI_SIGNING_PRIVATE_KEY`). Decisión del propietario.
-5. Cambiar `UPDATER_ENABLED` a `true` solo después de probar una actualización real en una máquina virtual.
+1. `manifest.json` carries a valid Ed25519 signature (`manifest.json.sig`)
+   made with the release key. Only the public key is pinned in the program
+   (`RELEASE_PUBLIC_KEY` in `apps/settings/src-tauri/src/updater.rs`).
+2. The manifest is for the release tag, its channel is `stable`, and it names
+   exactly one `-setup.exe` installer with a plain file name.
+3. The installer's size and SHA-256 match the manifest before anything runs.
 
-## Requisitos de seguridad del actualizador (objetivo)
-- Verificación de firma minisign antes de instalar (el plugin la exige).
-- Verificación SHA-256 de cada artefacto publicado.
-- Sin instalación automática: la opción por defecto es avisar.
-- Conservación de la configuración del usuario y copia de la versión anterior para restaurarla.
-- Historial de versiones y registro de cada instalación.
+Until `RELEASE_PUBLIC_KEY` is set, updates are off: no request leaves the
+machine and checks report an error, never "up to date".
+
+## One-time key setup (on your machine, never in the repository)
+
+The private key is a 32-byte seed kept as 64 hex digits in a file outside the
+repository, for example `C:\Users\<you>\jayu-release-key.txt`. Never commit it,
+never upload it to GitHub, never put it in a ZIP or artifact.
+
+Generate it with any tool that prints 32 random bytes as hex, for example in
+PowerShell:
+
+    -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) }) | Set-Content C:\Users\<you>\jayu-release-key.txt
+
+Then print the public key and paste it into `RELEASE_PUBLIC_KEY`:
+
+    cargo run -p norbanner-update --bin sign-release -- public C:\Users\<you>\jayu-release-key.txt
+
+## Publishing a release
+
+1. Build the installer (CI artifact `jayu-os-orion-win-x64`, file `*-setup.exe`).
+2. Create `manifest.json`, naming the installer as GitHub will publish it
+   (spaces become dots):
+
+       cargo run -p norbanner-update --bin sign-release -- manifest 0.1.88 <installer.exe> manifest.json
+
+3. Sign it:
+
+       cargo run -p norbanner-update --bin sign-release -- sign C:\Users\<you>\jayu-release-key.txt manifest.json manifest.json.sig
+
+4. Create tag `v0.1.88` and a release with the installer, `manifest.json` and
+   `manifest.json.sig`. The version must be higher than the installed one.
+
+## Private repository access
+
+While the repository is private, the app needs a read-only token. Run
+`scripts/store-update-token.ps1` once on the PC; it encrypts the token for your
+Windows account. The token never goes into the repository or the chat.
+
+## Recovery
+
+Before installing, the data folder `%APPDATA%\JAYU OS` is copied to
+`%APPDATA%\JAYU OS-update\backup`. If the installer fails, the copy is put back.
+If the process is killed mid-install, the next start of Settings restores it.
