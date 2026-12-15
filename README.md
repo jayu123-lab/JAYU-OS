@@ -176,8 +176,12 @@ network request paths:
 
 - Settings asks GitHub Releases for a newer version when it opens (turn it
   off in Settings → General → *Check for updates*).
-- The JAYU OS fork does not look lyrics up online: no song title, artist,
-  album or length leaves the PC. The lyrics island stays empty.
+- Synced lyrics come from [LRCLIB](https://lrclib.net) (its free public API),
+  and only after you allow online lookups (`dashboard.lyrics_online_consent`,
+  off by default). Once allowed, the song's title, artist, album and length
+  are sent to lrclib.net, only while the lyrics island is on. Until then
+  nothing leaves the PC and the island stays empty. Lookups are cached on
+  the PC for the session. Local `.lrc` files never leave the PC.
 - The weather panel makes an IP-based location request to `ipapi.co` and
   asks Open-Meteo for the current conditions and forecast. It runs only
   when you open the Weather tab, or while the bar's weather item (off by

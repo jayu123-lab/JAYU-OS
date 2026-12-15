@@ -157,9 +157,14 @@ ambas opcionales:
 
 - Configuración consulta GitHub Releases por una versión nueva al abrirse (se
   desactiva en Configuración → General → *Buscar actualizaciones*).
-- La versión JAYU OS no busca letras en línea: ni el título, ni el artista,
-  ni el álbum, ni la duración de la canción salen del equipo. La isla de
-  letras queda vacía.
+- Las letras sincronizadas llegan de [LRCLIB](https://lrclib.net) (su API
+  pública y gratuita), y solo si autorizas las búsquedas en línea
+  (`dashboard.lyrics_online_consent`, desactivado por defecto). Una vez
+  autorizado, el título, el artista, el álbum y la duración de la canción se
+  envían a lrclib.net, solo mientras la isla de letras está activa. Hasta
+  entonces no sale nada del equipo y la isla queda vacía. Las búsquedas se
+  guardan en caché en el equipo durante la sesión. Los archivos `.lrc` locales
+  nunca salen del equipo.
 
 ## Créditos
 

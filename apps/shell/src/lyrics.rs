@@ -1,16 +1,25 @@
-//! Lyrics are not looked up online in this build. JAYU OS used to send the
-//! title, artist, album and length of each song to lrclib.net, Unison and
-//! the Better Lyrics API; JAYU removes those requests. The lyrics island keeps
-//! its layout and simply has no lyrics to show.
-//! The WinHTTP client at the bottom of this file is the only HTTPS client
-//! left: the weather module uses it for the location the user configured.
+//! Synced lyrics for the playing song, from lrclib.net only (its free public
+//! API, see https://lrclib.net/docs). Nothing is sent until the user has
+//! allowed online lookups (`dashboard.lyrics_online_consent`); then only the
+//! title, the artist, the album and the length are sent, and only while the
+//! lyrics island is on. Results are kept for the session, so a song is looked
+//! up once. A lookup that cannot reach the service is retried later and is
+//! never shown as "no lyrics".
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+    time::Duration,
+};
 
-use norbanner_core::lyrics::Line;
+use norbanner_core::lyrics::{self, Line, Lookup};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, LPARAM, WPARAM},
         Networking::WinHttp::{
             INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
             WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
@@ -18,47 +27,240 @@ use windows::{
             WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
             WinHttpSetTimeouts,
         },
+        UI::WindowsAndMessaging::PostMessageW,
     },
     core::{HSTRING, PCWSTR, w},
 };
 
-/// Neutral user agent: no link to the upstream project is sent.
-const AGENT: PCWSTR = w!("JAYU-OS-ORION");
-/// Responses larger than this are not expected from the weather services.
+/// The lyrics service. The only host lyrics are ever requested from.
+const LRCLIB: &str = "lrclib.net";
+/// lrclib asks clients to name themselves.
+const AGENT: PCWSTR = w!("JAYU-OS (https://github.com/jayu123-lab/JAYU-OS)");
+/// Responses larger than this are not expected from the lyrics service.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// Which song a lookup would be for. Kept as the key of the per-song offsets.
+/// Which song a lookup is for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Song {
     pub title: String,
     pub artist: String,
     /// Helps choose between versions of the song.
     pub album: String,
-    /// The recording's length in whole seconds.
+    /// The recording's length in whole seconds. Part of the key: right
+    /// after a song change a player can report the new title with the old
+    /// song's length, and that lookup must not stand in for the real one.
     pub seconds: u64,
 }
 
-/// Lyric lookups are disabled: no song information leaves the PC.
-pub struct Fetcher;
+/// A finished lookup: the lyrics (`None` when there are none to show), or
+/// `Err` when the service could not be reached, which is tried again later.
+pub type Found = (Song, Result<Option<Arc<Vec<Line>>>, ()>);
+
+pub struct Fetcher {
+    requests: SyncSender<(Song, Option<Duration>)>,
+    results: Arc<Mutex<Vec<Found>>>,
+    cache: HashMap<Song, Option<Arc<Vec<Line>>>>,
+    pending: Option<Song>,
+}
 
 impl Fetcher {
-    /// Always starts. Nothing runs in the background and nothing connects.
-    pub fn start(_hwnd: HWND, _message: u32) -> Option<Self> {
-        Some(Self)
+    /// Starts the worker; it posts `message` to `hwnd` when a lookup ends.
+    /// The worker sends nothing until a song is asked for.
+    pub fn start(hwnd: HWND, message: u32) -> Option<Self> {
+        let (requests, inbox) = mpsc::sync_channel(1);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let window = hwnd.0 as isize;
+        {
+            let results = results.clone();
+            thread::Builder::new()
+                .name("jayu-lyrics".into())
+                .spawn(move || run(&inbox, &results, window, message))
+                .ok()?;
+        }
+        Some(Self {
+            requests,
+            results,
+            cache: HashMap::new(),
+            pending: None,
+        })
     }
 
-    /// No lyrics for any song. `Some(None)` is a final answer, so the island
-    /// shows its "no lyrics" state instead of waiting for a lookup.
-    pub fn get(
-        &mut self,
-        _song: &Song,
-        _length: Option<Duration>,
-    ) -> Option<Option<Arc<Vec<Line>>>> {
-        Some(None)
+    /// The lyrics for `song` if they are known; otherwise starts a lookup
+    /// (one at a time) and returns `None` until it ends. Called again while
+    /// the song plays, it starts the lookup once the worker is free.
+    pub fn get(&mut self, song: &Song, length: Option<Duration>) -> Option<Option<Arc<Vec<Line>>>> {
+        if let Some(known) = self.cache.get(song) {
+            return Some(known.clone());
+        }
+        if self.pending.as_ref() != Some(song)
+            && self.requests.try_send((song.clone(), length)).is_ok()
+        {
+            self.pending = Some(song.clone());
+        }
+        None
     }
 
-    /// Nothing is ever pending, so there is nothing to collect.
-    pub fn collect(&mut self) {}
+    /// Takes every finished lookup: found or not found go into the cache;
+    /// a song whose lookup failed (no network, the service too slow) is
+    /// left out, so asking again looks it up again.
+    pub fn collect(&mut self) {
+        let finished = self
+            .results
+            .lock()
+            .map(|mut results| std::mem::take(&mut *results))
+            .unwrap_or_default();
+        for (song, outcome) in finished {
+            if self.pending.as_ref() == Some(&song) {
+                self.pending = None;
+            }
+            match outcome {
+                Ok(lines) => {
+                    self.cache.insert(song, lines);
+                }
+                Err(()) => norbanner_shell::log::line(&format!(
+                    "lyrics: lookup failed for \"{}\" by {}; will try again",
+                    song.title, song.artist
+                )),
+            }
+        }
+    }
+}
+
+fn run(
+    inbox: &Receiver<(Song, Option<Duration>)>,
+    results: &Mutex<Vec<Found>>,
+    window: isize,
+    message: u32,
+) {
+    while let Ok((song, length)) = inbox.recv() {
+        let outcome = match lrclib(&song, length) {
+            Ok(Lookup::Synced(lines)) => Ok(Some(Arc::new(lines))),
+            Ok(Lookup::Instrumental) => {
+                norbanner_shell::log::line(&format!(
+                    "lyrics: \"{}\" by {} is instrumental",
+                    song.title, song.artist
+                ));
+                Ok(None)
+            }
+            Ok(Lookup::NotFound) => Ok(None),
+            Err(()) => Err(()),
+        };
+        if let Ok(mut queue) = results.lock() {
+            queue.push((song, outcome));
+        }
+        // SAFETY: Posts a notification by value to the shell's own window.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(window as *mut _)), message, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Looks the song up on lrclib as players name it (they add "(Official
+/// Video)", "Artist - " and guest lists that the service does not have):
+/// first by title and main artist, then with a general search, then with the
+/// player's own words. A version whose title names another recording (a
+/// remix, a live take) is never used. [`lyrics::pick`] chooses among the
+/// versions with synced lyrics; the first search that yields one wins.
+fn lrclib(song: &Song, length: Option<Duration>) -> Result<Lookup, ()> {
+    let title = lyrics::clean_title(&song.title, &song.artist);
+    let artist = lyrics::main_artist(&song.artist);
+    if title.is_empty() {
+        return Ok(Lookup::NotFound);
+    }
+    let mut by_fields = format!("/api/search?track_name={}", lyrics::query_value(&title));
+    if !artist.is_empty() {
+        by_fields.push_str(&format!("&artist_name={}", lyrics::query_value(&artist)));
+    }
+    let mut searches = vec![
+        by_fields,
+        format!(
+            "/api/search?q={}",
+            lyrics::query_value(format!("{title} {artist}").trim())
+        ),
+    ];
+    if title != song.title.trim() || artist != song.artist.trim() {
+        let mut raw = format!(
+            "/api/search?track_name={}",
+            lyrics::query_value(song.title.trim())
+        );
+        if !song.artist.trim().is_empty() {
+            raw.push_str(&format!(
+                "&artist_name={}",
+                lyrics::query_value(song.artist.trim())
+            ));
+        }
+        searches.push(raw);
+    }
+    let artist_lower = artist.to_lowercase();
+    // A search that could not reach the service makes the whole lookup a
+    // failure (tried again later) unless another one found the lyrics.
+    let mut failed = false;
+    let mut instrumental = false;
+    let found = searches.iter().find_map(|path| {
+        let body = match get(LRCLIB, path) {
+            Ok(Some(body)) => body,
+            Ok(None) => return None,
+            Err(()) => {
+                failed = true;
+                return None;
+            }
+        };
+        let results: Vec<serde_json::Value> = serde_json::from_slice(&body).ok()?;
+        let mut versions = Vec::new();
+        let mut candidates = Vec::new();
+        for result in &results {
+            // A general search also finds other artists' songs of that name.
+            let theirs = field(result, "artistName").to_lowercase();
+            if !artist_lower.is_empty() && !theirs.contains(&artist_lower) {
+                continue;
+            }
+            // A remix's or a live take's timing is not this recording's.
+            if !lyrics::same_version(&song.title, field(result, "trackName")) {
+                continue;
+            }
+            let Some(lines) = result
+                .get("syncedLyrics")
+                .and_then(serde_json::Value::as_str)
+                .map(lyrics::parse)
+                .filter(|lines| !lines.is_empty())
+            else {
+                if result
+                    .get("instrumental")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    instrumental = true;
+                }
+                continue;
+            };
+            candidates.push(lyrics::Candidate {
+                duration: result.get("duration").and_then(serde_json::Value::as_f64),
+                album: field(result, "albumName").to_string(),
+                first: lines[0].at,
+            });
+            versions.push(lines);
+        }
+        let chosen = lyrics::pick(
+            &candidates,
+            length.map(|length| length.as_secs_f64()),
+            &song.album,
+        )?;
+        Some(versions.swap_remove(chosen))
+    });
+    match found {
+        Some(lines) => Ok(Lookup::Synced(lines)),
+        None if failed => Err(()),
+        None if instrumental => Ok(Lookup::Instrumental),
+        None => Ok(Lookup::NotFound),
+    }
+}
+
+/// A string field of a JSON object, or "".
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
 }
 
 /// Closes a WinHTTP handle when dropped.

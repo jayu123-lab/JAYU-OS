@@ -100,7 +100,7 @@
   "dashboardHint": "Sale del borde superior: reloj, calendario, recursos y multimedia.",
   "dashboardSize": "Tamaño",
   "lyricsIsland": "Isla de letras",
-  "lyricsIslandHint": "Muestra arriba la letra sincronizada de la canción que suena, en el escritorio. En esta versión no se buscan letras en línea, así que la isla queda vacía.",
+  "lyricsIslandHint": "Muestra arriba la letra sincronizada de la canción que suena, en el escritorio. La letra se busca en línea (LRCLIB) solo si lo permites; hasta entonces la isla queda vacía.",
   "lyricsAnimation": "Animación de la letra",
   "mediaStyle": "Estilo de la música",
   "mediaFront": "Portada",

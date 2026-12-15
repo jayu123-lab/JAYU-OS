@@ -100,7 +100,7 @@
   "dashboardHint": "从顶部边缘展开：时钟、日历、资源和媒体。",
   "dashboardSize": "大小",
   "lyricsIsland": "歌词岛",
-  "lyricsIslandHint": "在桌面顶部显示正在播放歌曲的同步歌词。本版本不在线查找歌词，因此该区域保持为空。",
+  "lyricsIslandHint": "在桌面顶部显示正在播放歌曲的同步歌词。只有在您允许后才会在线查找歌词（LRCLIB）；在此之前该区域保持为空。",
   "lyricsAnimation": "歌词动画",
   "mediaStyle": "音乐样式",
   "mediaFront": "封面",

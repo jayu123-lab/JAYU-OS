@@ -323,8 +323,11 @@ section!(
         /// Refresh interval of the resource meters, in milliseconds.
         resource_update_interval: u32 = 1000,
         /// A small island at the top shows the playing song's synced lyrics.
-        /// JAYU fork: online lookup is removed, so the island shows no lyrics.
         lyrics: bool = false,
+        /// The user has allowed looking lyrics up online on LRCLIB (lrclib.net).
+        /// Only the song's title, artist, album and length are sent, and only
+        /// while this is on. Off until the user turns it on in Settings.
+        lyrics_online_consent: bool = false,
         /// How the lyrics move: `sweep` (colour fills word by word), `word`
         /// (the word being sung stands out), `line` (whole lines slide in)
         /// or `fade` (lines fade into each other).
@@ -1047,6 +1050,13 @@ mod tests {
         let config = super::Config::default();
         assert!(!config.general.check_updates);
         assert!(!config.general.auto_update);
+        assert!(!config.dashboard.lyrics);
+    }
+
+    #[test]
+    fn lyrics_never_leave_the_pc_until_consented() {
+        let config = super::Config::default();
+        assert!(!config.dashboard.lyrics_online_consent);
         assert!(!config.dashboard.lyrics);
     }
 

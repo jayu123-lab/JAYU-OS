@@ -100,7 +100,7 @@
   "dashboardHint": "Sort du bord haut : horloge, calendrier, ressources et médias.",
   "dashboardSize": "Taille",
   "lyricsIsland": "Îlot des paroles",
-  "lyricsIslandHint": "Affiche en haut les paroles synchronisées du morceau en cours, sur le bureau. Dans cette version, les paroles ne sont pas recherchées en ligne : l'îlot reste vide.",
+  "lyricsIslandHint": "Affiche en haut les paroles synchronisées du morceau en cours, sur le bureau. Les paroles ne sont cherchées en ligne (LRCLIB) qu'avec ton autorisation ; jusque-là, l'îlot reste vide.",
   "lyricsAnimation": "Animation des paroles",
   "mediaStyle": "Style de la musique",
   "mediaFront": "Pochette",

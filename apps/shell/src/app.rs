@@ -1800,6 +1800,7 @@ impl App {
         match norbanner_config::update(&self.config_path, |mut saved| {
             saved.theme = config.theme.clone();
             saved.dashboard.lyrics = config.dashboard.lyrics;
+            saved.dashboard.lyrics_online_consent = config.dashboard.lyrics_online_consent;
             saved.bar.pins.clone_from(&config.bar.pins);
             // The bar's menu swaps the app icons and the app's name.
             saved.bar.entries.clone_from(&config.bar.entries);
@@ -2233,7 +2234,13 @@ impl App {
     /// one-shot timer for the next change. Nothing runs in between.
     fn sync_lyrics(&mut self) {
         let now = Instant::now();
-        let track = self.state.media.as_ref().filter(|_| self.lyrics_wanted());
+        // The only path that sends a song to the lyrics service: it needs the
+        // user's consent as well as the island (or a lyrics widget) being on.
+        let track = self
+            .state
+            .media
+            .as_ref()
+            .filter(|_| self.lyrics_wanted() && self.config.dashboard.lyrics_online_consent);
         // Only once the player has said how long the song is: without it
         // another recording's timings could be taken (and kept).
         let song = track.and_then(song_of);

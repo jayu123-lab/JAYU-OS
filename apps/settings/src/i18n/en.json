@@ -100,7 +100,7 @@
   "dashboardHint": "Grows from the top edge: clock, calendar, resources and media.",
   "dashboardSize": "Size",
   "lyricsIsland": "Lyrics island",
-  "lyricsIslandHint": "Shows the playing song's synced lyrics at the top, on the desktop. In this build lyrics are not looked up online, so the island stays empty.",
+  "lyricsIslandHint": "Shows the playing song's synced lyrics at the top, on the desktop. Lyrics are looked up online (LRCLIB) only after you allow it; until then the island stays empty.",
   "lyricsAnimation": "Lyrics animation",
   "mediaStyle": "Music style",
   "mediaFront": "Cover",
