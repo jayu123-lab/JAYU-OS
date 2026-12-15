@@ -239,5 +239,11 @@
   "performanceBalanced": "均衡",
   "performanceVisual": "视觉",
   "neonFrame": "霓虹边框",
-  "neonFrameHint": "窗口周围的柔和光晕，取自正在播放歌曲的封面颜色，随音乐节拍跳动。"
+  "neonFrameHint": "窗口周围的柔和光晕，取自正在播放歌曲的封面颜色，随音乐节拍跳动。",
+  "lyricsOnline": "在线查找歌词",
+  "lyricsOnlineHint": "歌词来自 LRCLIB。开启之前不会发送任何内容。开启后只发送歌曲的标题、艺术家、专辑和时长，并且仅在歌词岛开启时发送。",
+  "weatherCity": "城市",
+  "weatherCityHint": "天气面板使用的城市，在 Open-Meteo 上搜索。更改之前默认为马拉加。",
+  "useFahrenheit": "使用华氏度",
+  "weatherCard": "天气"
 }

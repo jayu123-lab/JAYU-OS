@@ -239,5 +239,11 @@
   "performanceBalanced": "Equilibrado",
   "performanceVisual": "Visual",
   "neonFrame": "Moldura neon",
-  "neonFrameHint": "Uma luz suave em volta das janelas com a cor da capa da música, no ritmo da música."
+  "neonFrameHint": "Uma luz suave em volta das janelas com a cor da capa da música, no ritmo da música.",
+  "lyricsOnline": "Procurar letras online",
+  "lyricsOnlineHint": "As letras vêm do LRCLIB. Nada é enviado até você ativar. Depois, só o título, o artista, o álbum e a duração da música são enviados, e apenas enquanto a ilha de letras estiver ativa.",
+  "weatherCity": "Cidade",
+  "weatherCityHint": "A cidade do painel do tempo, pesquisada no Open-Meteo. Málaga até você mudar.",
+  "useFahrenheit": "Usar Fahrenheit",
+  "weatherCard": "Tempo"
 }

@@ -239,5 +239,11 @@
   "performanceBalanced": "Balanced",
   "performanceVisual": "Visual",
   "neonFrame": "Neon frame",
-  "neonFrameHint": "A soft light around the windows in the colour of the playing song's cover, beating with the music."
+  "neonFrameHint": "A soft light around the windows in the colour of the playing song's cover, beating with the music.",
+  "lyricsOnline": "Look up lyrics online",
+  "lyricsOnlineHint": "Lyrics come from LRCLIB. Nothing is sent until you turn this on. Then only the song's title, artist, album and length are sent, and only while the lyrics island is on.",
+  "weatherCity": "City",
+  "weatherCityHint": "The city for the weather panel, searched on Open-Meteo. Málaga until you change it.",
+  "useFahrenheit": "Use Fahrenheit",
+  "weatherCard": "Weather"
 }

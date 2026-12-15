@@ -239,5 +239,11 @@
   "performanceBalanced": "Équilibré",
   "performanceVisual": "Visuel",
   "neonFrame": "Cadre néon",
-  "neonFrameHint": "Une lumière douce autour des fenêtres, aux couleurs de la pochette en cours, au rythme de la musique."
+  "neonFrameHint": "Une lumière douce autour des fenêtres, aux couleurs de la pochette en cours, au rythme de la musique.",
+  "lyricsOnline": "Chercher les paroles en ligne",
+  "lyricsOnlineHint": "Les paroles viennent de LRCLIB. Rien n'est envoyé tant que tu ne l'actives pas. Ensuite, seuls le titre, l'artiste, l'album et la durée du morceau sont envoyés, uniquement pendant que l'îlot des paroles est affiché.",
+  "weatherCity": "Ville",
+  "weatherCityHint": "La ville du panneau météo, recherchée sur Open-Meteo. Málaga jusqu'à ce que tu la changes.",
+  "useFahrenheit": "Utiliser les degrés Fahrenheit",
+  "weatherCard": "Météo"
 }

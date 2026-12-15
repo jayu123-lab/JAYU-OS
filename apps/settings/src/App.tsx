@@ -445,6 +445,10 @@ export function App() {
             options={LYRICS_ANIMATIONS.map((value) => ({ value, label: lyricsAnimationLabel(t, value) }))}
             onChange={(lyricsAnimation) => change({ dashboard: { lyricsAnimation } })} />
         </SubRow>
+        <Row label={t.lyricsOnline} hint={t.lyricsOnlineHint}>
+          <Toggle label={t.lyricsOnline} checked={config.dashboard.lyricsOnlineConsent ?? false}
+            onChange={(lyricsOnlineConsent) => change({ dashboard: { lyricsOnlineConsent } })} />
+        </Row>
         <Row label={t.mediaStyle}>
           <Select label={t.mediaStyle} value={config.dashboard.mediaStyle ?? "front"}
             options={[
@@ -638,6 +642,17 @@ export function App() {
           <input className="text-input wide" value={config.paths.wallpaperDir} aria-label={t.wallpaperDir}
             placeholder="C:\Users\…\Pictures\Wallpapers"
             onChange={(e) => change({ paths: { wallpaperDir: e.target.value } })} />
+        </Row>
+      </Card>
+      <Card title={t.weatherCard}>
+        <Row label={t.weatherCity} hint={t.weatherCityHint} stacked>
+          <input className="text-input wide" value={config.services.weatherLocation} aria-label={t.weatherCity}
+            placeholder="Málaga, Spain"
+            onChange={(e) => change({ services: { weatherLocation: e.target.value } })} />
+        </Row>
+        <Row label={t.useFahrenheit}>
+          <Toggle label={t.useFahrenheit} checked={config.services.useFahrenheit}
+            onChange={(useFahrenheit) => change({ services: { useFahrenheit } })} />
         </Row>
       </Card>
       <Card title={t.updates}>
