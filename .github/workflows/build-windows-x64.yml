@@ -66,10 +66,10 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace --locked
 
-      - name: Build norbanner (shell)
+      - name: Build JAYU OS shell (jayu-os.exe)
         run: cargo build --release --locked -p norbanner
 
-      - name: Build norbanner-settings (Tauri app)
+      - name: Build JAYU OS settings (jayu-os-settings.exe)
         run: cargo build --release --locked -p norbanner-settings
 
       # Bundles the NSIS installer. createUpdaterArtifacts is false in

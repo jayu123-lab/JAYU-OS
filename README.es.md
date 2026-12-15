@@ -2,7 +2,9 @@
 
 <img src="assets/brand/jayu-os-256.png" alt="Logo de JAYU OS" width="128">
 
-### Norbanner — una shell de escritorio estilo Caelestia para Windows
+### JAYU OS — ORION Intelligence
+
+*Your desktop. Your universe. Your intelligence.*
 
   Un marco alrededor de la pantalla, una barra vertical y paneles que salen de
   sus bordes, coloreados con Material You a partir de tu fondo de pantalla.
@@ -11,9 +13,11 @@
 
 </div>
 
-![Norbanner en Windows: la barra a la izquierda y, en su propio escritorio, un reloj, la letra en vivo y un widget de música](assets/screenshots/norbanner-desktop.jpg)
+![JAYU OS en Windows: el escritorio del dragón con sus widgets](assets/screenshots/jayu-os-escritorio-dragon.jpg)
 
-Norbanner lleva el aspecto y el comportamiento de
+**Estado.** Versión temprana. Las pruebas en un PC Windows real están pendientes. En desarrollo y todavía no disponible: mover iconos y carpetas entre monitores, la galería de fondos, JAYU Update, ORION AI HUB y su memoria, ORION Voice, Google Calendar, JAYU News y SENTINEL.
+
+JAYU OS lleva el aspecto y el comportamiento de
 [Caelestia](https://github.com/caelestia-dots/shell), la shell de Quickshell
 para Hyprland, a Windows 10 y 11. Está escrita en Rust sobre
 Direct3D, Direct2D y DirectComposition; comparte el diseño de Caelestia, no su
@@ -58,8 +62,8 @@ código.
 - **App de Configuración** al estilo de Nexus de Caelestia, en ocho idiomas,
   con vista previa en vivo de los colores. Los cambios se aplican al momento;
   `shell.json` también se puede editar a mano.
-- **Programable:** `norbanner shell drawers toggle launcher`, `norbanner shell
-  scheme variant vibrant`, `norbanner shell wallpaper set <archivo>`… (ver
+- **Programable:** `jayu-os shell drawers toggle launcher`, `jayu-os shell
+  scheme variant vibrant`, `jayu-os shell wallpaper set <archivo>`… (ver
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#ipc)).
 - Un proceso guardián devuelve la barra de tareas y el área de trabajo si la
   shell se cierra de forma inesperada.
@@ -69,7 +73,7 @@ módulos de Caelestia están hechos y cuáles vienen después.
 
 ## Su propio escritorio
 
-Norbanner puede reemplazar el escritorio de Windows por el suyo, dibujado en
+JAYU OS puede reemplazar el escritorio de Windows por el suyo, dibujado en
 la GPU justo delante del fondo de pantalla. Actívalo en Configuración →
 Paneles → *Escritorio*.
 
@@ -77,7 +81,7 @@ Paneles → *Escritorio*.
   carpeta Escritorio con sus iconos reales, partiendo de la disposición que
   ya tenía Windows. Selecciona varios arrastrando o con Ctrl y muévelos
   juntos; las casillas bajo el puntero se iluminan al arrastrar.
-- **Menús modernos.** Un menú de clic derecho dibujado por Norbanner que
+- **Menús modernos.** Un menú de clic derecho dibujado por JAYU OS que
   conserva los comandos de Windows (Abrir con, Enviar a, Git, Propiedades…),
   para uno o varios elementos.
 - **Categorías.** Cajas opcionales que ordenan los iconos por tipo (apps,
@@ -105,22 +109,18 @@ Paneles → *Escritorio*.
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/launcher.jpg" alt="Lanzador: apps fijadas y categorías"><br><sub>Lanzador: apps fijadas y categorías</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/dashboard.jpg" alt="Panel: reloj, calendario, recursos y la canción"><br><sub>Panel: reloj, calendario, recursos y la canción</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-lanzador.jpg" alt="Lanzador: apps fijadas y categorías"><br><sub>Lanzador: apps fijadas y categorías</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-reloj-y-musica.jpg" alt="Reloj, calendario y música"><br><sub>Reloj, calendario y música</sub></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-editor.jpg" alt="Editor del escritorio con el inspector del widget"><br><sub>Editor del escritorio con el inspector del widget</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-menu.jpg" alt="Menú del escritorio con los comandos de Windows"><br><sub>Menú del escritorio con los comandos de Windows</sub></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-style.png" alt="Configuración: fondo y colores"><br><sub>Configuración: fondo y colores</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-desktop.png" alt="Configuración: el escritorio"><br><sub>Configuración: el escritorio</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-bosque-magico.jpg" alt="Escritorio con el fondo del bosque mágico"><br><sub>Escritorio con el fondo del bosque mágico</sub></td>
+<td width="50%"></td>
 </tr>
 </table>
 
 ## Instalar
 
-**[Descargar JAYU-OS-Setup.exe](https://github.com/OWNER/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
+**[Descargar JAYU-OS-Setup.exe](https://github.com/jayu123-lab/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
 (Windows 10 versión 1903 o posterior, o Windows 11; 64 bits). Se instala solo
 para tu usuario, sin permisos de administrador. SmartScreen puede no
 reconocerlo aún: elige **Más información → Ejecutar de todas formas**.
@@ -132,14 +132,14 @@ Studio, Node.js y pnpm.
 
 ```powershell
 cargo run -p norbanner                 # la shell
-cargo run -p norbanner -- --restore    # devolver a mano la barra de tareas y el área de trabajo
+cargo run -p jayu-os -- --restore    # devolver a mano la barra de tareas y el área de trabajo
 ```
 
 Para probarla sin ocultar tu barra de tareas, usa una configuración de prueba:
 
 ```powershell
 '{ "general": { "replaceTaskbar": false, "reserveSpace": false } }' > $env:TEMP\shell.json
-$env:NORBANNER_CONFIG = "$env:TEMP\shell.json"; cargo run -p norbanner
+$env:JAYU_OS_CONFIG = "$env:TEMP\shell.json"; cargo run -p norbanner
 ```
 
 Configuración:
@@ -152,23 +152,23 @@ pnpm tauri dev
 
 ## Privacidad
 
-Norbanner no recoge datos ni tiene telemetría. Hace dos peticiones de red,
-ambas opcionales:
+JAYU OS no recoge datos ni tiene telemetría. Hace estas peticiones de red, todas opcionales:
 
 - Configuración consulta GitHub Releases por una versión nueva al abrirse (se
   desactiva en Configuración → General → *Buscar actualizaciones*).
-- Las letras sincronizadas llegan de [LRCLIB](https://lrclib.net) (su API
-  pública y gratuita), y solo si autorizas las búsquedas en línea
-  (`dashboard.lyrics_online_consent`, desactivado por defecto). Una vez
-  autorizado, el título, el artista, el álbum y la duración de la canción se
-  envían a lrclib.net, solo mientras la isla de letras está activa. Hasta
-  entonces no sale nada del equipo y la isla queda vacía. Las búsquedas se
-  guardan en caché en el equipo durante la sesión. Los archivos `.lrc` locales
-  nunca salen del equipo.
+- Las letras sincronizadas llegan de [LRCLIB](https://lrclib.net), y solo si
+  autorizas las búsquedas en línea (`dashboard.lyrics_online_consent`,
+  desactivado por defecto). Una vez autorizado, se envían el título, el artista,
+  el álbum y la duración de la canción, solo mientras la isla de letras está
+  activa. Las letras buscadas se guardan en memoria durante la sesión.
+- El panel del tiempo pide a Open-Meteo la ciudad que configures en Ajustes. No
+  te localiza por dirección IP. Solo se ejecuta al abrir la pestaña del tiempo,
+  o mientras el elemento del clima de la barra (desactivado por defecto) esté
+  activo.
 
 ## Créditos
 
-Norbanner se construyó a partir de dos proyectos de código abierto:
+JAYU OS es una bifurcación de Norbanner, que se construyó a partir de dos proyectos de código abierto:
 
 - **[Muelle](https://github.com/crafter-station/Muelle)** de Crafter Station
   y colaboradores (MIT): la base de código para Windows de la que partió

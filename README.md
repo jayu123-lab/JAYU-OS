@@ -2,7 +2,9 @@
 
 <img src="assets/brand/jayu-os-256.png" alt="JAYU OS logo" width="128">
 
-### Norbanner — a Caelestia-style desktop shell for Windows
+### JAYU OS — ORION Intelligence
+
+*Your desktop. Your universe. Your intelligence.*
 
   A frame around the screen, a vertical bar and drawers that grow out of its
   edges, coloured with Material You from your wallpaper.
@@ -11,9 +13,11 @@
 
 </div>
 
-![Norbanner on Windows: the bar on the left, and on its own desktop a clock, live lyrics and a music widget](assets/screenshots/norbanner-desktop.jpg)
+![JAYU OS on Windows: the dragon desktop with its widgets](assets/screenshots/jayu-os-escritorio-dragon.jpg)
 
-Norbanner brings the look and feel of [Caelestia](https://github.com/caelestia-dots/shell),
+**Status.** Early build. Testing on a real Windows PC is still pending. In development and not available yet: moving icons and folders across monitors, the wallpaper gallery, JAYU Update, ORION AI HUB and its memory, ORION Voice, Google Calendar, JAYU News and SENTINEL.
+
+JAYU OS brings the look and feel of [Caelestia](https://github.com/caelestia-dots/shell),
 the Quickshell shell for Hyprland, to Windows 10 and 11. It is written in Rust on
 Direct3D, Direct2D and DirectComposition; it shares
 Caelestia's design, not its code.
@@ -56,8 +60,8 @@ Caelestia's design, not its code.
 - **Settings app** styled after Caelestia's Nexus, in eight languages, with a
   live preview of the colours. Changes apply immediately; `shell.json` can
   also be edited by hand.
-- **Scriptable:** `norbanner shell drawers toggle launcher`, `norbanner shell scheme
-  variant vibrant`, `norbanner shell wallpaper set <file>`… (see
+- **Scriptable:** `jayu-os shell drawers toggle launcher`, `jayu-os shell scheme
+  variant vibrant`, `jayu-os shell wallpaper set <file>`… (see
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#ipc)).
 - A watchdog restores the Windows taskbar and work area if the shell exits
   unexpectedly.
@@ -67,14 +71,14 @@ Caelestia modules are done and planned.
 
 ## Its own desktop
 
-Norbanner can replace Windows' desktop with its own, drawn on the GPU just in
+JAYU OS can replace Windows' desktop with its own, drawn on the GPU just in
 front of the wallpaper. Turn it on in Settings → Panels → *Desktop*.
 
 - **Your icons, synced.** The Desktop folder's files and shortcuts with their
   real icons, starting from the layout Windows already had. Select several
   with a drag or Ctrl and move them together; the cells under the pointer
   glow as you drag.
-- **Modern menus.** A right-click menu drawn by Norbanner that still carries
+- **Modern menus.** A right-click menu drawn by JAYU OS that still carries
   Windows' own commands (Open with, Send to, Git, Properties…), for one item or
   many.
 - **Categories.** Optional boxes that sort the icons by kind (apps, folders,
@@ -102,22 +106,18 @@ front of the wallpaper. Turn it on in Settings → Panels → *Desktop*.
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/launcher.jpg" alt="Launcher: pinned apps and categories"><br><sub>Launcher: pinned apps and categories</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/dashboard.jpg" alt="Dashboard: clock, calendar, resources and the song"><br><sub>Dashboard: clock, calendar, resources and the song</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-lanzador.jpg" alt="Launcher: pinned apps and categories"><br><sub>Launcher: pinned apps and categories</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-reloj-y-musica.jpg" alt="Clock, calendar and music"><br><sub>Clock, calendar and music</sub></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-editor.jpg" alt="Desktop editor with the widget inspector"><br><sub>Desktop editor with the widget inspector</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-menu.jpg" alt="Desktop menu with Windows' own commands"><br><sub>Desktop menu with Windows' own commands</sub></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-style.png" alt="Settings: wallpaper and colours"><br><sub>Settings: wallpaper and colours</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-desktop.png" alt="Settings: the desktop"><br><sub>Settings: the desktop</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-bosque-magico.jpg" alt="Desktop with the magic forest wallpaper"><br><sub>Desktop with the magic forest wallpaper</sub></td>
+<td width="50%"></td>
 </tr>
 </table>
 
 ## Install
 
-**[Download JAYU-OS-Setup.exe](https://github.com/OWNER/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
+**[Download JAYU-OS-Setup.exe](https://github.com/jayu123-lab/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
 (Windows 10 version 1903 or later, or Windows 11; 64-bit). It installs for
 your user only, without administrator rights. SmartScreen may not recognise
 it yet: choose **More info → Run anyway**.
@@ -129,14 +129,14 @@ Tools, Node.js and pnpm.
 
 ```powershell
 cargo run -p norbanner                 # the shell
-cargo run -p norbanner -- --restore    # bring the taskbar and work area back by hand
+cargo run -p jayu-os -- --restore    # bring the taskbar and work area back by hand
 ```
 
 To try it without hiding your taskbar, point it at a test configuration:
 
 ```powershell
 '{ "general": { "replaceTaskbar": false, "reserveSpace": false } }' > $env:TEMP\shell.json
-$env:NORBANNER_CONFIG = "$env:TEMP\shell.json"; cargo run -p norbanner
+$env:JAYU_OS_CONFIG = "$env:TEMP\shell.json"; cargo run -p norbanner
 ```
 
 Settings:
@@ -160,36 +160,31 @@ cd apps\settings; pnpm test; pnpm build
 
 | Path | Purpose |
 |---|---|
-| `apps/shell` | The shell (`norbanner.exe`) |
-| `apps/settings` | Tauri settings app (`norbanner-settings.exe`) |
+| `apps/shell` | The shell (`jayu-os.exe`) |
+| `apps/settings` | Tauri settings app (`jayu-os-settings.exe`) |
 | `crates/norbanner-core` | Platform-independent motion, geometry, distance field, search |
 | `crates/norbanner-theme` | Material You colour schemes |
 | `crates/norbanner-config` | `shell.json` schema and persistence |
 | `crates/norbanner-shell` | Windows services |
 | `assets/fonts` | Rubik, a Material Symbols Rounded subset (`scripts/subset-icons.py`) and Faith Collapsing |
-| `norbanner` | Website |
 
 ## Privacy
 
-Norbanner collects no data and has no telemetry. It makes three optional
-network request paths:
+JAYU OS collects no data and has no telemetry. It makes these optional network requests:
 
 - Settings asks GitHub Releases for a newer version when it opens (turn it
   off in Settings → General → *Check for updates*).
-- Synced lyrics come from [LRCLIB](https://lrclib.net) (its free public API),
-  and only after you allow online lookups (`dashboard.lyrics_online_consent`,
-  off by default). Once allowed, the song's title, artist, album and length
-  are sent to lrclib.net, only while the lyrics island is on. Until then
-  nothing leaves the PC and the island stays empty. Lookups are cached on
-  the PC for the session. Local `.lrc` files never leave the PC.
-- The weather panel makes an IP-based location request to `ipapi.co` and
-  asks Open-Meteo for the current conditions and forecast. It runs only
-  when you open the Weather tab, or while the bar's weather item (off by
-  default) is switched on.
+- Synced lyrics come from [LRCLIB](https://lrclib.net), and only after you allow
+  online lookups (`dashboard.lyrics_online_consent`, off by default). Once
+  allowed, the song's title, artist, album and length are sent, and only while
+  the lyrics island is on. Looked-up lyrics are kept in memory for the session.
+- The weather panel asks Open-Meteo for the city you set in Settings. It does
+  not locate you by IP address. It runs only when you open the Weather tab, or
+  while the bar's weather item (off by default) is on.
 
 ## Credits
 
-Norbanner was built from two open-source projects:
+JAYU OS is a fork of Norbanner, which was built from two open-source projects:
 
 - **[Muelle](https://github.com/crafter-station/Muelle)** by Crafter Station
   and contributors (MIT): the Windows code base Norbanner started from.

@@ -153,7 +153,7 @@ pub fn run(pid: u32) -> Result<()> {
     {
         Ok(process) => unsafe { Owned::new(process) },
         Err(error) => {
-            eprintln!("norbanner: el guardián no pudo abrir el dock: {error}");
+            eprintln!("jayu-os: el guardián no pudo abrir el dock: {error}");
             restore_desktop();
             return Ok(());
         }
