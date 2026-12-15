@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "source": "JAYU_Wallpapers_Originales.zip",
+  "library": [
+    {
+      "file": "01_Reino_de_la_Alianza.png",
+      "id": "01",
+      "title": "Reino de la Alianza",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3058705,
+      "sha256": "14b0dcf8a8b5d1cafa3b6b4e1965e7e16e53e5ed4b11e5cc5dca5a42de95af23",
+      "distribution": "blocked",
+      "note": "Estandartes con el león de la Alianza (emblema de terceros). No publicar.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "02_Galaxia_purpura.png",
+      "id": "02",
+      "title": "Galaxia purpura",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 2717884,
+      "sha256": "413db146f9513cbd87556fc1b2ae58763a5ef46f3bd18a88c95172c828482167",
+      "distribution": "ok",
+      "note": "Sin emblemas de terceros detectados en la revisión visual.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "03_Fortaleza_de_la_tormenta.png",
+      "id": "03",
+      "title": "Fortaleza de la tormenta",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3223880,
+      "sha256": "9ad6b4719c2b3e26394e0da8232af3d00fdd40b2cab416197b4acae2d8caf335",
+      "distribution": "review",
+      "note": "Posibles escudos en el castillo; revisar a resolución completa.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "04_Reino_volcanico.png",
+      "id": "04",
+      "title": "Reino volcanico",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 2801793,
+      "sha256": "9d796ae42f7c617ab441bf2aa2b3e3a6875e10c74b19e71ae9038596724a8bb8",
+      "distribution": "ok",
+      "note": "Sin emblemas de terceros detectados en la revisión visual.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "05_Bosque_del_arbol_del_mundo.png",
+      "id": "05",
+      "title": "Bosque del arbol del mundo",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3729860,
+      "sha256": "21282b13ae932629180beae4d41fa8ff3e52baff5f4efb288dc860fea10df098",
+      "distribution": "review",
+      "note": "Posibles símbolos grabados en el árbol y el arco; revisar.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "06_Ciudadela_de_hielo.png",
+      "id": "06",
+      "title": "Ciudadela de hielo",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3290609,
+      "sha256": "7cd581a00d19ae0c801314834b0ec972fce9e471c21e582ac0ca9848818b6a3f",
+      "distribution": "review",
+      "note": "Posibles escudos en las murallas; revisar.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "07_Puerto_del_reino.png",
+      "id": "07",
+      "title": "Puerto del reino",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3346734,
+      "sha256": "edbe50a8ec578b0b5c0e4b27205dd1fbe101cb6ad110b03c57c2a2f4f2584806",
+      "distribution": "blocked",
+      "note": "Estandartes con el emblema de la Alianza (terceros). No publicar.",
+      "license": "pendiente de confirmar (propietario)"
+    },
+    {
+      "file": "08_Santuario_de_la_selva.png",
+      "id": "08",
+      "title": "Santuario de la selva",
+      "width": 1672,
+      "height": 941,
+      "format": "PNG",
+      "bytes": 3551122,
+      "sha256": "2377cf32217c5732c2ff6b7db31302bc23c75bf3f8b0f16152a29e723d96aaf5",
+      "distribution": "ok",
+      "note": "Sin emblemas de terceros detectados en la revisión visual.",
+      "license": "pendiente de confirmar (propietario)"
+    }
+  ]
+}
