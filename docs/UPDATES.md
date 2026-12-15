@@ -1,56 +1,62 @@
-# JAYU OS updates
+# Actualizaciones de JAYU OS — estado y procedimiento
 
-Updates come only from `jayu123-lab/JAYU-OS` (GitHub Releases). Nothing is
-installed unless it is verified in this order:
+## Estado actual
+- Las actualizaciones vienen solo de `jayu123-lab/JAYU-OS` (GitHub Releases).
+- La clave pública de publicación (`RELEASE_PUBLIC_KEY` en
+  `apps/settings/src-tauri/src/updater.rs`) está **vacía**. Mientras lo esté:
+  no sale ninguna petición de red y las comprobaciones devuelven un error, nunca
+  "actualizado".
+- `tauri-plugin-updater` ya no se usa. Nada depende de los servidores de Norbanner.
+- La instalación automática es opcional (`auto_update` en la configuración).
+  Si está desactivada, solo se avisa y el usuario decide.
 
-1. `manifest.json` carries a valid Ed25519 signature (`manifest.json.sig`)
-   made with the release key. Only the public key is pinned in the program
-   (`RELEASE_PUBLIC_KEY` in `apps/settings/src-tauri/src/updater.rs`).
-2. The manifest is for the release tag, its channel is `stable`, and it names
-   exactly one `-setup.exe` installer with a plain file name.
-3. The installer's size and SHA-256 match the manifest before anything runs.
+## Verificación antes de instalar
+1. `manifest.json` lleva una firma Ed25519 válida (`manifest.json.sig`) hecha con la
+   clave privada de publicación. Solo la clave pública va en el programa.
+2. El manifiesto es del mismo tag de la release, su canal es `stable` y nombra
+   exactamente un instalador `-setup.exe` con nombre de archivo seguro.
+3. El tamaño y el SHA-256 del instalador coinciden con el manifiesto antes de ejecutarlo.
 
-Until `RELEASE_PUBLIC_KEY` is set, updates are off: no request leaves the
-machine and checks report an error, never "up to date".
+## Clave de publicación (una vez, en tu máquina; nunca en el repositorio)
+La clave privada es una semilla de 32 bytes escrita como 64 dígitos hexadecimales,
+guardada fuera del repositorio, por ejemplo en `C:\Users\<tú>\jayu-release-key.txt`.
+No la subas a GitHub, no la pongas en un ZIP ni en un artefacto.
 
-## One-time key setup (on your machine, never in the repository)
+Genérala con cualquier herramienta que escriba 32 bytes aleatorios en hexadecimal, por ejemplo en PowerShell:
 
-The private key is a 32-byte seed kept as 64 hex digits in a file outside the
-repository, for example `C:\Users\<you>\jayu-release-key.txt`. Never commit it,
-never upload it to GitHub, never put it in a ZIP or artifact.
+    -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) }) | Set-Content C:\Users\<tú>\jayu-release-key.txt
 
-Generate it with any tool that prints 32 random bytes as hex, for example in
-PowerShell:
+Después obtén la clave pública y pégala en `RELEASE_PUBLIC_KEY`:
 
-    -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) }) | Set-Content C:\Users\<you>\jayu-release-key.txt
+    cargo run -p norbanner-update --bin sign-release -- public C:\Users\<tú>\jayu-release-key.txt
 
-Then print the public key and paste it into `RELEASE_PUBLIC_KEY`:
+## Publicar una versión
+1. Compila el instalador (artefacto de CI `jayu-os-orion-win-x64`, archivo `*-setup.exe`).
+2. Crea `manifest.json` con el nombre que GitHub publicará (los espacios pasan a puntos):
 
-    cargo run -p norbanner-update --bin sign-release -- public C:\Users\<you>\jayu-release-key.txt
+       cargo run -p norbanner-update --bin sign-release -- manifest 0.1.88 <instalador.exe> manifest.json
 
-## Publishing a release
+3. Fírmalo:
 
-1. Build the installer (CI artifact `jayu-os-orion-win-x64`, file `*-setup.exe`).
-2. Create `manifest.json`, naming the installer as GitHub will publish it
-   (spaces become dots):
+       cargo run -p norbanner-update --bin sign-release -- sign C:\Users\<tú>\jayu-release-key.txt manifest.json manifest.json.sig
 
-       cargo run -p norbanner-update --bin sign-release -- manifest 0.1.88 <installer.exe> manifest.json
+4. Crea el tag `v0.1.88` y la release con el instalador, `manifest.json` y
+   `manifest.json.sig`. La versión debe ser **mayor** que la instalada: la versión
+   actual del código es `0.1.87`, así que la primera release debe ser al menos `0.1.88`.
 
-3. Sign it:
+## Repositorio privado
+Mientras el repositorio sea privado, la app necesita un token de solo lectura.
+Ejecuta una vez `scripts/store-update-token.ps1` en el PC: cifra el token para tu
+cuenta de Windows. El token nunca va al repositorio ni al chat.
 
-       cargo run -p norbanner-update --bin sign-release -- sign C:\Users\<you>\jayu-release-key.txt manifest.json manifest.json.sig
+## Copia de seguridad y recuperación
+Antes de instalar se copia la carpeta de datos `%APPDATA%\JAYU OS` a
+`%APPDATA%\JAYU OS-update\backup`. Si el instalador falla, la copia se restaura.
+Si el proceso se interrumpe a mitad, el siguiente arranque de Ajustes la restaura.
+Al terminar bien, la copia se borra.
 
-4. Create tag `v0.1.88` and a release with the installer, `manifest.json` and
-   `manifest.json.sig`. The version must be higher than the installed one.
-
-## Private repository access
-
-While the repository is private, the app needs a read-only token. Run
-`scripts/store-update-token.ps1` once on the PC; it encrypts the token for your
-Windows account. The token never goes into the repository or the chat.
-
-## Recovery
-
-Before installing, the data folder `%APPDATA%\JAYU OS` is copied to
-`%APPDATA%\JAYU OS-update\backup`. If the installer fails, the copy is put back.
-If the process is killed mid-install, the next start of Settings restores it.
+## Pendiente (no implementado aún)
+- Historial de versiones y registro de cada instalación.
+- Prueba física de la instalación real sobre una versión instalada: comprobar que
+  el instalador NSIS, en modo silencioso, no cierra el propio proceso que lo lanza
+  (la comprobación `CheckIfAppIsRunning` de la plantilla no está verificada).
