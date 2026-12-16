@@ -22,6 +22,12 @@ use tokio::time::Instant;
 /// Idle time after which an adapter stops its child process.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// Deadlines inside `ManagedChild::kill`: together they stay under the 10 s
+/// that `Lifecycle::shutdown` allows.
+#[cfg(windows)]
+const TASKKILL_WAIT: Duration = Duration::from_secs(5);
+const CHILD_WAIT: Duration = Duration::from_secs(3);
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -154,16 +160,26 @@ mod job {
                 .map_err(|e| format!("OpenProcess falló: {e}"))
         }
 
-        /// Alive and in ORION's job? Always asked on the kept handle.
-        pub fn state(&self) -> PidJob {
+        /// Alive? `Err` when the OS could not answer. Asked on the kept handle.
+        pub fn is_alive(&self) -> Result<bool, String> {
             use windows::Win32::System::Threading::GetExitCodeProcess;
             const STILL_ACTIVE: u32 = 259;
             let mut code = 0u32;
             // SAFETY: the handle is valid until `Drop`; `code` is a local out-parameter.
-            match unsafe { GetExitCodeProcess(self.0, &mut code) } {
-                Err(e) => PidJob::Error(format!("GetExitCodeProcess falló: {e}")),
-                Ok(()) if code != STILL_ACTIVE => PidJob::Gone,
-                Ok(()) => match try_process_in_job(self.0) {
+            unsafe { GetExitCodeProcess(self.0, &mut code) }
+                .map_err(|e| format!("GetExitCodeProcess falló: {e}"))?;
+            Ok(code == STILL_ACTIVE)
+        }
+
+        /// Alive and in THE CALLING PROCESS's job (the one it adopted itself)?
+        /// Only meaningful in a process that called
+        /// `adopt_current_process_into_job`: ask it from the auxiliary process,
+        /// never from a parent that has another job (or none).
+        pub fn state(&self) -> PidJob {
+            match self.is_alive() {
+                Err(e) => PidJob::Error(e),
+                Ok(false) => PidJob::Gone,
+                Ok(true) => match try_process_in_job(self.0) {
                     Ok(true) => PidJob::InJob,
                     Ok(false) => PidJob::NotInJob,
                     Err(e) => PidJob::Error(e),
@@ -277,33 +293,35 @@ impl ManagedChild {
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
             match cmd.spawn() {
-                Ok(mut killer) => {
-                    match tokio::time::timeout(Duration::from_secs(8), killer.wait()).await {
-                        Ok(Ok(status)) if status.success() => None,
-                        Ok(Ok(status)) => Some(format!(
-                            "taskkill terminó con código {}",
-                            status.code().map_or_else(|| "?".into(), |c| c.to_string())
-                        )),
-                        Ok(Err(e)) => Some(format!("taskkill falló: {e}")),
-                        Err(_) => Some("taskkill no terminó a tiempo".into()),
-                    }
-                }
+                Ok(mut killer) => match tokio::time::timeout(TASKKILL_WAIT, killer.wait()).await {
+                    Ok(Ok(status)) if status.success() => None,
+                    Ok(Ok(status)) => Some(format!(
+                        "taskkill terminó con código {}",
+                        status.code().map_or_else(|| "?".into(), |c| c.to_string())
+                    )),
+                    Ok(Err(e)) => Some(format!("taskkill falló: {e}")),
+                    Err(_) => Some("taskkill no terminó a tiempo".into()),
+                },
                 Err(e) => Some(format!("no se pudo lanzar taskkill: {e}")),
             }
         };
         #[cfg(not(windows))]
         let tree_error: Option<String> = None;
-        // Always attack the direct child as well; `kill` waits for it.
-        let direct = self.child.kill().await;
-        let gone = matches!(self.child.try_wait(), Ok(Some(_)));
+        // Always attack the direct child as well, then wait for it WITH a
+        // deadline (an unkillable process must not hang the caller).
+        let direct = self.child.start_kill();
+        let waited = tokio::time::timeout(CHILD_WAIT, self.child.wait()).await;
+        let gone = matches!(waited, Ok(Ok(_))) || matches!(self.child.try_wait(), Ok(Some(_)));
         match (tree_error, direct, gone) {
-            (None, Ok(()), true) => Ok(()),
             (Some(why), _, _) => Err(std::io::Error::other(format!(
                 "no se pudo terminar el árbol de procesos {pid}: {why}"
             ))),
-            (None, Err(e), _) => Err(e),
+            // Confirmed dead is what matters, even if the second kill found
+            // nothing left to kill.
+            (None, _, true) => Ok(()),
+            (None, Err(e), false) => Err(e),
             (None, Ok(()), false) => Err(std::io::Error::other(format!(
-                "el proceso {pid} sigue vivo tras matarlo"
+                "el proceso {pid} sigue vivo tras matarlo (plazo vencido)"
             ))),
         }
     }
@@ -742,8 +760,9 @@ mod tests {
         })
     }
 
-    /// Child half: joins the job, opens the browser on a one-time URL, reports
-    /// the browser PID and stays alive until the parent closes its stdin (so the
+    /// Child half: joins the job, opens the browser on a one-time URL, checks
+    /// against ITS OWN job that the browser is outside it, reports
+    /// `RESULT pid=.. job=in|out|err:..` and stays alive until the parent closes its stdin (so the
     /// parent can open a handle to the browser while this process still exists).
     #[cfg(windows)]
     #[tokio::test]
@@ -787,6 +806,18 @@ mod tests {
             return;
         };
         let pid = netstat_pid(peer.port(), port);
+        // The check against the job happens HERE, in the process that owns it
+        // (the parent has a different job): on a handle opened right away.
+        let job_state = pid.map(|p| {
+            job::ProcHandle::open(p).map_or_else(
+                |e| format!("err:{}", e.replace(' ', "_")),
+                |h| match h.state() {
+                    job::PidJob::InJob => "in".to_owned(),
+                    job::PidJob::NotInJob => "out".to_owned(),
+                    other => format!("err:{other:?}").replace(' ', "_"),
+                },
+            )
+        });
         let body = "<h1>ORION test</h1><p>Puedes cerrar esta pestana.</p>";
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -795,7 +826,10 @@ mod tests {
         let _ = stream.write_all(reply.as_bytes()).await;
         let _ = stream.shutdown().await;
         match pid {
-            Some(pid) => println!("RESULT pid={pid}"),
+            Some(pid) => println!(
+                "RESULT pid={pid} job={}",
+                job_state.unwrap_or_else(|| "err:sin_estado".into())
+            ),
             None => println!("RESULT pid_unknown"),
         }
         // Stay alive until the parent has its handle (it closes our stdin), then
@@ -843,22 +877,23 @@ mod tests {
             .find_map(|w| w.strip_prefix("pid="))
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("no se identificó el navegador: {line}"));
-        // The handle is taken BEFORE the child (the auxiliary process) ends and
-        // is the only thing used from here on: no reopening by PID.
-        let browser = job::ProcHandle::open(pid).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(
-            browser.state(),
-            job::PidJob::NotInJob,
-            "el navegador {pid} está en el job con el hijo vivo"
+        // The job check was done by the auxiliary process (it owns the job).
+        assert!(
+            line.contains("job=out"),
+            "el navegador {pid} no está fuera del job del auxiliar: {line}"
         );
+        // The handle is taken BEFORE the child ends and is the only thing used
+        // from here on, and only to see that the browser is alive.
+        let browser = job::ProcHandle::open(pid).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(browser.is_alive(), Ok(true), "el navegador {pid} no vive");
         // Closing stdin lets the child end; its job closes with it.
         drop(child.stdin.take());
         let _ = child.wait();
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(
-            browser.state(),
-            job::PidJob::NotInJob,
-            "el navegador {pid} no sigue vivo fuera del job"
+            browser.is_alive(),
+            Ok(true),
+            "el navegador {pid} no sigue vivo tras cerrar el job"
         );
         println!("BROWSER pid={pid} sigue vivo tras cerrar el proceso que lo abrió");
     }

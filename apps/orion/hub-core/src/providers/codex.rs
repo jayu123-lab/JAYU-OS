@@ -43,16 +43,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::lifecycle::{Lifecycle, StartError, Stoppable};
 use crate::procs::{self, IDLE_TIMEOUT, IdleTimer, ManagedChild};
 use crate::provider::{
     AuthState, ChatMessage, ChatOutcome, ChatRequest, ConnectFlow, CostClass, ModelInfo,
@@ -846,8 +848,32 @@ struct Client {
     /// Why turns are refused for this process (MCP servers that could not be
     /// switched off...). Reading the account still works.
     startup_block: StdMutex<Option<String>>,
-    /// Shared with `Inner`: set when a kill could not be confirmed.
-    stop_failed: Arc<AtomicBool>,
+    /// The adapter's life cycle: stops requested from a turn go through it, so
+    /// they run detached and their result is recorded.
+    life: Weak<Lifecycle<Client>>,
+    /// Tests: simulated slow stop `(delay, fails)`, shared with `Inner`.
+    #[cfg(test)]
+    stop_sim: Arc<StdMutex<Option<(Duration, bool)>>>,
+}
+
+impl Stoppable for Client {
+    /// Kills the process tree itself. True only when it is confirmed dead.
+    fn stop(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            self.alive.store(false, Ordering::SeqCst);
+            #[allow(unused_mut)]
+            let mut confirmed = self.child.lock().await.kill().await.is_ok();
+            #[cfg(test)]
+            {
+                let sim = *lock(&self.stop_sim);
+                if let Some((delay, fails)) = sim {
+                    tokio::time::sleep(delay).await;
+                    confirmed &= !fails;
+                }
+            }
+            confirmed
+        })
+    }
 }
 
 async fn write_line(stdin: &Mutex<ChildStdin>, value: &Value) -> std::io::Result<()> {
@@ -906,10 +932,13 @@ impl Client {
         self.alive.load(Ordering::SeqCst)
     }
 
-    async fn stop(&self) {
+    /// Stops this app server from inside a turn (or any cancellable future):
+    /// the kill runs in a detached task of the life cycle, which records the
+    /// result and is waited for with a deadline.
+    async fn shut_down(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        if self.child.lock().await.kill().await.is_err() {
-            self.stop_failed.store(true, Ordering::SeqCst);
+        if let Some(life) = self.life.upgrade() {
+            life.shutdown().await;
         }
     }
 }
@@ -984,7 +1013,8 @@ async fn reader_task(
 struct Inner {
     workdir: PathBuf,
     exe_override: Option<PathBuf>,
-    client: Mutex<Option<Arc<Client>>>,
+    /// Start and stop of the app server, in detached tasks (see `lifecycle`).
+    life: Arc<Lifecycle<Client>>,
     /// One request at a time on the shared process.
     turn_lock: Mutex<()>,
     idle: OnceLock<IdleTimer>,
@@ -993,18 +1023,15 @@ struct Inner {
     known_mcp: StdMutex<Vec<String>>,
     /// Arguments placed before `app-server` (tests run a fake through `node`).
     arg_prefix: Vec<String>,
-    /// A process could not be confirmed dead. Sticky: `send` reports
-    /// `StopUnconfirmed` from then on (the orchestrator blocks the provider).
-    stop_failed: Arc<AtomicBool>,
     /// Tests: simulated slow stop `(delay, fails)`.
     #[cfg(test)]
-    stop_sim: StdMutex<Option<(Duration, bool)>>,
+    stop_sim: Arc<StdMutex<Option<(Duration, bool)>>>,
 }
 
 impl Inner {
     /// The stop failure outranks whatever error came with it.
     fn stop_error_or(&self, error: ProviderError) -> ProviderError {
-        if self.stop_failed.load(Ordering::SeqCst) {
+        if self.life.is_failed() {
             self.unconfirmed()
         } else {
             error
@@ -1012,9 +1039,14 @@ impl Inner {
     }
 
     fn unconfirmed(&self) -> ProviderError {
-        ProviderError::StopUnconfirmed(
-            "no se pudo confirmar que el servidor de Codex se detuvo".into(),
-        )
+        self.life.unconfirmed()
+    }
+
+    fn unconfirmed_start(&self) -> StartError {
+        StartError {
+            error: self.unconfirmed(),
+            unconfirmed: true,
+        }
     }
 
     fn exe(&self) -> Option<PathBuf> {
@@ -1048,41 +1080,30 @@ impl Inner {
         })
     }
 
-    /// Stops one client. Every stop goes through here.
-    async fn stop_client(&self, client: &Client) {
-        client.stop().await;
-        #[cfg(test)]
-        {
-            let sim = *lock(&self.stop_sim);
-            if let Some((delay, fails)) = sim {
-                tokio::time::sleep(delay).await;
-                if fails {
-                    self.stop_failed.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-    }
-
-    /// The `client` lock is held for the WHOLE stop (including the wait for the
-    /// process tree to die): `client()` and so every `send`, `models`... that
-    /// arrives meanwhile waits here and then sees `stop_failed`.
+    /// Stops the app server in a detached task and waits for it with a
+    /// deadline (`Lifecycle::shutdown`): cancelling the caller loses nothing,
+    /// and a failure is recorded as `StopFailed` before anything is released.
     async fn stop(&self) {
-        let mut guard = self.client.lock().await;
-        if let Some(c) = guard.take() {
-            self.stop_client(&c).await;
-        }
+        self.life.shutdown().await;
     }
 
+    /// The live client, starting one if needed. A dead one is replaced only
+    /// after its stop is confirmed.
     async fn client(self: &Arc<Self>) -> ProviderResult<Arc<Client>> {
-        let mut guard = self.client.lock().await;
-        if self.stop_failed.load(Ordering::SeqCst) {
-            return Err(self.unconfirmed());
-        }
-        if let Some(c) = guard.as_ref()
-            && c.is_alive()
-        {
-            return Ok(c.clone());
-        }
+        let me = self.clone();
+        self.life
+            .acquire(
+                move || {
+                    let me = me.clone();
+                    Box::pin(async move { me.start_client().await })
+                },
+                |c| Box::pin(async move { c.is_alive() }),
+            )
+            .await
+    }
+
+    /// Runs inside the detached start task.
+    async fn start_client(self: &Arc<Self>) -> Result<Arc<Client>, StartError> {
         let exe = self
             .exe()
             .ok_or_else(|| ProviderError::NotInstalled(INSTALL_HINT.into()))?;
@@ -1092,15 +1113,11 @@ impl Inner {
             let known = lock(&self.known_mcp).clone();
             let client = self.launch(&exe, &known).await?;
             match self.startup_check(&client).await {
-                Ok(enabled) if enabled.is_empty() => {
-                    *guard = Some(client.clone());
-                    return Ok(client);
-                }
+                Ok(enabled) if enabled.is_empty() => return Ok(client),
                 Ok(enabled) if attempt == 0 => {
-                    self.stop_client(&client).await;
                     // The first process is not confirmed dead: never start a second.
-                    if self.stop_failed.load(Ordering::SeqCst) {
-                        return Err(self.unconfirmed());
+                    if !client.stop().await {
+                        return Err(self.unconfirmed_start());
                     }
                     let mut known = lock(&self.known_mcp);
                     for name in enabled {
@@ -1116,16 +1133,17 @@ impl Inner {
                         "no se pudieron desactivar los servidores MCP de Codex: {}",
                         enabled.join(", ")
                     ));
-                    *guard = Some(client.clone());
                     return Ok(client);
                 }
                 Err(e) => {
-                    self.stop_client(&client).await;
-                    return Err(self.stop_error_or(e));
+                    if !client.stop().await {
+                        return Err(self.unconfirmed_start());
+                    }
+                    return Err(e.into());
                 }
             }
         }
-        Err(ProviderError::Protocol("Codex no arrancó".into()))
+        Err(ProviderError::Protocol("Codex no arrancó".into()).into())
     }
 
     /// Spawns the app server with every tool-bearing feature switched off and
@@ -1134,7 +1152,7 @@ impl Inner {
         self: &Arc<Self>,
         exe: &std::path::Path,
         disabled_mcp: &[String],
-    ) -> ProviderResult<Arc<Client>> {
+    ) -> Result<Arc<Client>, StartError> {
         let mut cmd = Command::new(exe);
         cmd.args(&self.arg_prefix)
             .args(app_server_args(disabled_mcp)?)
@@ -1146,10 +1164,9 @@ impl Inner {
             .map_err(|e| ProviderError::Protocol(format!("no se pudo iniciar Codex: {e}")))?;
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             if child.kill().await.is_err() {
-                self.stop_failed.store(true, Ordering::SeqCst);
-                return Err(self.unconfirmed());
+                return Err(self.unconfirmed_start());
             }
-            return Err(ProviderError::Protocol("Codex sin stdio".into()));
+            return Err(ProviderError::Protocol("Codex sin stdio".into()).into());
         };
         if let Some(mut stderr) = child.take_stderr() {
             // Drain so the pipe never fills; the content is never logged.
@@ -1179,7 +1196,9 @@ impl Inner {
             alive,
             login_error,
             startup_block: StdMutex::new(None),
-            stop_failed: self.stop_failed.clone(),
+            life: Arc::downgrade(&self.life),
+            #[cfg(test)]
+            stop_sim: self.stop_sim.clone(),
         });
         let init = json!({
             "clientInfo": {
@@ -1195,8 +1214,10 @@ impl Inner {
         }
         .await;
         if let Err(e) = started {
-            self.stop_client(&client).await;
-            return Err(self.stop_error_or(e));
+            if !client.stop().await {
+                return Err(self.unconfirmed_start());
+            }
+            return Err(e.into());
         }
         Ok(client)
     }
@@ -1238,14 +1259,13 @@ impl CodexAdapter {
             inner: Arc::new(Inner {
                 workdir,
                 exe_override: None,
-                client: Mutex::new(None),
+                life: Lifecycle::new("el servidor de Codex"),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
-                stop_failed: Arc::default(),
                 #[cfg(test)]
-                stop_sim: StdMutex::new(None),
+                stop_sim: Arc::default(),
             }),
         }
     }
@@ -1257,14 +1277,13 @@ impl CodexAdapter {
             inner: Arc::new(Inner {
                 workdir,
                 exe_override: Some(exe),
-                client: Mutex::new(None),
+                life: Lifecycle::new("el servidor de Codex"),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
-                stop_failed: Arc::default(),
                 #[cfg(test)]
-                stop_sim: StdMutex::new(None),
+                stop_sim: Arc::default(),
             }),
         }
     }
@@ -1276,14 +1295,13 @@ impl CodexAdapter {
             inner: Arc::new(Inner {
                 workdir,
                 exe_override: Some(exe),
-                client: Mutex::new(None),
+                life: Lifecycle::new("el servidor de Codex"),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: prefix_args,
-                stop_failed: Arc::default(),
                 #[cfg(test)]
-                stop_sim: StdMutex::new(None),
+                stop_sim: Arc::default(),
             }),
         }
     }
@@ -1428,7 +1446,7 @@ impl ProviderAdapter for CodexAdapter {
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         let _hold = self.inner.idle().hold();
-        if self.inner.stop_failed.load(Ordering::SeqCst) {
+        if self.inner.life.is_failed() {
             return Err(self.inner.unconfirmed());
         }
         let (client, kind) = tokio::select! {
@@ -1462,7 +1480,7 @@ impl ProviderAdapter for CodexAdapter {
         })?;
         plan_guard(&limits)?;
         // Re-read right before the turn: a stop may have failed meanwhile.
-        if self.inner.stop_failed.load(Ordering::SeqCst) {
+        if self.inner.life.is_failed() {
             return Err(self.inner.unconfirmed());
         }
 
@@ -1479,7 +1497,7 @@ impl ProviderAdapter for CodexAdapter {
         .await;
         *lock(&client.subscriber) = None;
         // A failed stop wins over any result: nothing is known to be stopped.
-        if self.inner.stop_failed.load(Ordering::SeqCst) {
+        if self.inner.life.is_failed() {
             return Err(self.inner.unconfirmed());
         }
         let acc = outcome?;
@@ -1617,7 +1635,7 @@ async fn abort_turn(
     rx: &mut mpsc::UnboundedReceiver<Value>,
 ) {
     let Some(turn_id) = turn_id else {
-        client.stop().await;
+        client.shut_down().await;
         return;
     };
     let interrupted = client
@@ -1628,7 +1646,7 @@ async fn abort_turn(
         )
         .await;
     if interrupted.is_err() {
-        client.stop().await;
+        client.shut_down().await;
         return;
     }
     let confirmed = tokio::time::timeout(INTERRUPT_WAIT, async {
@@ -1646,7 +1664,7 @@ async fn abort_turn(
     })
     .await;
     if confirmed != Ok(true) {
-        client.stop().await;
+        client.shut_down().await;
     }
 }
 
@@ -1663,7 +1681,7 @@ async fn run_turn(
         r = client.request("thread/start", build_thread_start(request, &cwd)) => r?,
         () = cancel.cancelled() => {
             // Nothing is running yet, but the thread may be created: drop the process.
-            client.stop().await;
+            client.shut_down().await;
             return Err(ProviderError::Cancelled);
         }
     };
@@ -1677,7 +1695,7 @@ async fn run_turn(
     tokio::select! {
         r = verify_barrier(client, workdir, &thread_id) => r?,
         () = cancel.cancelled() => {
-            client.stop().await;
+            client.shut_down().await;
             return Err(ProviderError::Cancelled);
         }
     }
@@ -2366,8 +2384,11 @@ rl.on('line', (line) => {
         }
 
         async fn process_alive(&self) -> bool {
-            let guard = self.adapter.inner.client.lock().await;
-            guard.as_ref().is_some_and(|c| c.is_alive())
+            self.adapter
+                .inner
+                .life
+                .current()
+                .is_some_and(|c| c.is_alive())
         }
     }
 

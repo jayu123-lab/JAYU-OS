@@ -12,9 +12,11 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::lifecycle::{Lifecycle, StartError, Stoppable};
 use crate::provider::{
     AuthState, ChatOutcome, ChatRequest, ConnectFlow, CostClass, ModelInfo, ProviderAdapter,
     ProviderError, ProviderId, ProviderResult, ProviderStatus, QuotaInfo, StreamEvent, Usage,
@@ -48,6 +50,22 @@ pub enum Scenario {
     Unkillable,
     /// Returns at once, saying its process could not be confirmed stopped.
     StopUnconfirmed,
+    /// Sends one delta, starts a stop of its (simulated) server that never
+    /// ends, and ignores the cancellation. Its `shutdown()` is the real
+    /// `Lifecycle::shutdown` (with its deadline) on that hanging stop.
+    SlowStop,
+}
+
+/// A simulated server whose stop never finishes.
+struct HangingServer;
+
+impl Stoppable for HangingServer {
+    fn stop(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            false
+        })
+    }
 }
 
 impl Scenario {
@@ -87,6 +105,7 @@ pub struct MockProvider {
     in_flight: AtomicUsize,
     shutdowns: AtomicUsize,
     shutdown_signal: Notify,
+    life: Arc<Lifecycle<HangingServer>>,
     usage_override: Mutex<Option<(u64, u64)>>,
     resets_at: Mutex<Option<String>>,
 }
@@ -120,6 +139,7 @@ impl MockProvider {
             in_flight: AtomicUsize::new(0),
             shutdowns: AtomicUsize::new(0),
             shutdown_signal: Notify::new(),
+            life: Lifecycle::new("el servidor simulado"),
             usage_override: Mutex::new(None),
             resets_at: Mutex::new(None),
         }
@@ -174,6 +194,12 @@ impl MockProvider {
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The life cycle of the `SlowStop` scenario ended in `StopFailed`.
+    #[must_use]
+    pub fn lifecycle_failed(&self) -> bool {
+        self.life.is_failed()
     }
 
     /// How many times `shutdown()` was called.
@@ -270,6 +296,7 @@ impl ProviderAdapter for MockProvider {
     async fn shutdown(&self) {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.shutdown_signal.notify_waiters();
+        self.life.shutdown().await;
     }
 }
 
@@ -371,6 +398,26 @@ impl MockProvider {
                         text: "parcial".into(),
                     })
                     .await;
+                std::future::pending::<()>().await;
+                Err(ProviderError::Cancelled)
+            }
+            Scenario::SlowStop => {
+                self.life
+                    .acquire(
+                        || -> BoxFuture<'static, Result<Arc<HangingServer>, StartError>> {
+                            Box::pin(async { Ok(Arc::new(HangingServer)) })
+                        },
+                        |_| Box::pin(async { true }),
+                    )
+                    .await?;
+                let _ = events
+                    .send(StreamEvent::Delta {
+                        text: "parcial".into(),
+                    })
+                    .await;
+                // A stop (idle timer, health failure...) is already running.
+                self.life.request_stop();
+                cancel.cancelled().await;
                 std::future::pending::<()>().await;
                 Err(ProviderError::Cancelled)
             }

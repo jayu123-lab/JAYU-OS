@@ -347,3 +347,37 @@ async fn stop_unconfirmed_from_models_poisons_and_keeps_the_slot() {
     );
     assert_eq!(stuck.calls(), 0);
 }
+
+/// (b) A hanging stop in progress when the user cancels: `shutdown()` returns
+/// within its own deadline (no deadlock), the provider ends up poisoned and the
+/// slot stays taken because nothing confirmed the stop.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_stop_during_a_cancel_poisons_the_provider_without_deadlock() {
+    let slow = MockProvider::new(GPT, Scenario::SlowStop);
+    let h = harness(std::slice::from_ref(&slow), &[], Limits::default());
+    let cancel = CancellationToken::new();
+    let orch = Arc::clone(&h.orch);
+    let request = input(&h, GPT, "hola");
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { orch.chat(request, cancel).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("interbloqueo: el cancel no terminó")
+        .unwrap();
+    assert_eq!(result.unwrap_err(), HubError::Cancelled);
+    assert_eq!(slow.shutdowns(), 1);
+    assert!(slow.lifecycle_failed(), "la parada no se confirmó");
+    assert!(
+        h.orch.is_busy(),
+        "la plaza NO se libera si no hubo confirmación"
+    );
+    let error = chat(&h, GPT, "otra").await.unwrap_err();
+    assert!(
+        matches!(&error, HubError::Provider(ProviderError::Blocked(m)) if m.contains("reinicia ORION")),
+        "{error:?}"
+    );
+}

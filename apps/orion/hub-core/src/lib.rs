@@ -5,10 +5,12 @@
 //! - `provider`: the shared contract (stable; change only with the lead's OK).
 //! - `cost`, `consent`, `personality`, `secrets`, `vault`, `orchestrator`,
 //!   `redact`, `mock`: core.
-//! - `providers::*`, `procs`: adapters and child-process hygiene.
+//! - `providers::*`, `procs`, `lifecycle`: adapters, child-process hygiene and
+//!   the detached start/stop state machine of their servers.
 
 pub mod consent;
 pub mod cost;
+pub mod lifecycle;
 pub mod orchestrator;
 pub mod personality;
 pub mod procs;

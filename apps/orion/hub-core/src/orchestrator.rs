@@ -47,6 +47,10 @@ use crate::{
 pub const COUNCIL_NOTICE: &str = "El consenso entre modelos no garantiza la verdad.";
 /// After a cancel, how long the adapter gets to acknowledge it on its own.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
+/// How long `adapter.shutdown()` itself may take. The adapters give their stop
+/// 10 s (`lifecycle::SHUTDOWN_DEADLINE`); this is the orchestrator's own limit,
+/// so a `shutdown()` that hangs can never hold the call (or the slot) hostage.
+const SHUTDOWN_CALL_WAIT: Duration = Duration::from_secs(15);
 /// After `adapter.shutdown()`, how long until the call is dropped for good.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
@@ -1034,7 +1038,14 @@ impl Orchestrator {
         if let Ok(done) = tokio::time::timeout(CANCEL_WAIT, &mut *work).await {
             return Some(done);
         }
-        adapter.shutdown().await;
+        // Its own deadline, independent of the grace period and of any lock: if
+        // the shutdown never returns, the call counts as abandoned (`None`).
+        if tokio::time::timeout(SHUTDOWN_CALL_WAIT, adapter.shutdown())
+            .await
+            .is_err()
+        {
+            return None;
+        }
         tokio::time::timeout(SHUTDOWN_WAIT, &mut *work).await.ok()
     }
 

@@ -28,7 +28,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +35,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use rand::RngCore;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::lifecycle::{Lifecycle, StartError, Stoppable};
 use crate::procs::{self, IDLE_TIMEOUT, IdleTimer, ManagedChild, SseParser};
 use crate::provider::{
     AuthState, ChatOutcome, ChatRequest, ConnectFlow, CostClass, ModelInfo, ProviderAdapter,
@@ -577,6 +578,25 @@ struct Server {
     child: Mutex<ManagedChild>,
     base: String,
     http: reqwest::Client,
+    /// Tests: simulated slow stop `(delay, fails)`.
+    #[cfg(test)]
+    stop_sim: Option<(Duration, bool)>,
+}
+
+impl Stoppable for Server {
+    /// True when the process tree is confirmed dead.
+    fn stop(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            #[allow(unused_mut)]
+            let mut confirmed = self.child.lock().await.kill().await.is_ok();
+            #[cfg(test)]
+            if let Some((delay, fails)) = self.stop_sim {
+                tokio::time::sleep(delay).await;
+                confirmed &= !fails;
+            }
+            confirmed
+        })
+    }
 }
 
 impl Server {
@@ -614,11 +634,6 @@ impl Server {
         serde_json::from_str(&text)
             .map_err(|_| ProviderError::Protocol("respuesta de OpenCode no válida".into()))
     }
-
-    /// True when the process tree is confirmed dead.
-    async fn stop(&self) -> bool {
-        self.child.lock().await.kill().await.is_ok()
-    }
 }
 
 fn random_password() -> String {
@@ -630,22 +645,15 @@ fn random_password() -> String {
 struct Inner {
     workdir: PathBuf,
     exe_override: Option<PathBuf>,
-    server: Mutex<Option<Arc<Server>>>,
+    /// Start and stop of the server, in detached tasks (see `lifecycle`).
+    life: Arc<Lifecycle<Server>>,
     turn_lock: Mutex<()>,
     idle: OnceLock<IdleTimer>,
-    /// A server could not be confirmed dead. Sticky: the next `send` (and the
-    /// one that saw it) reports `StopUnconfirmed`.
-    stop_failed: AtomicBool,
-    /// Tests: simulated slow stop `(delay, fails)`.
-    #[cfg(test)]
-    stop_sim: std::sync::Mutex<Option<(Duration, bool)>>,
 }
 
 impl Inner {
     fn unconfirmed(&self) -> ProviderError {
-        ProviderError::StopUnconfirmed(
-            "no se pudo confirmar que el servidor de OpenCode se detuvo".into(),
-        )
+        self.life.unconfirmed()
     }
 
     fn exe(&self) -> Option<PathBuf> {
@@ -669,58 +677,52 @@ impl Inner {
         })
     }
 
-    /// Kills the process tree of one server and records a failure. Every stop
-    /// goes through here, with the `server` lock held by the caller.
-    async fn stop_server(&self, server: &Server) -> bool {
-        #[allow(unused_mut)]
-        let mut confirmed = server.stop().await;
-        #[cfg(test)]
-        {
-            let sim = *self
-                .stop_sim
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((delay, fails)) = sim {
-                tokio::time::sleep(delay).await;
-                confirmed &= !fails;
-            }
-        }
-        if !confirmed {
-            self.stop_failed.store(true, Ordering::SeqCst);
-        }
-        confirmed
-    }
-
-    /// The `server` lock is held for the WHOLE stop (including the wait for the
-    /// process tree to die): `server()`, and so every `send`, `models` and
-    /// `status` that arrives meanwhile, waits here and then sees `stop_failed`
-    /// instead of starting another server.
+    /// Stops the server in a detached task and waits for it with a deadline
+    /// (`Lifecycle::shutdown`): cancelling the caller loses nothing, and a
+    /// failure is recorded as `StopFailed` before anything is released.
     async fn stop(&self) {
-        let mut guard = self.server.lock().await;
-        if let Some(s) = guard.take() {
-            self.stop_server(&s).await;
-        }
+        self.life.shutdown().await;
     }
 
+    /// The healthy server, starting one if needed. A server that fails its
+    /// health check is replaced only after its stop is confirmed.
     async fn server(self: &Arc<Self>) -> ProviderResult<Arc<Server>> {
-        let mut guard = self.server.lock().await;
-        if self.stop_failed.load(Ordering::SeqCst) {
-            return Err(self.unconfirmed());
-        }
-        if let Some(s) = guard.as_ref() {
-            if s.call(Method::GET, "/global/health", None).await.is_ok() {
-                return Ok(s.clone());
-            }
-            let s = s.clone();
-            *guard = None;
-            if !self.stop_server(&s).await {
-                return Err(self.unconfirmed());
-            }
-        }
+        let me = self.clone();
+        self.life
+            .acquire(
+                move || {
+                    let me = me.clone();
+                    Box::pin(async move { me.start_server().await })
+                },
+                |s| {
+                    Box::pin(
+                        async move { s.call(Method::GET, "/global/health", None).await.is_ok() },
+                    )
+                },
+            )
+            .await
+    }
+
+    /// Runs inside the detached start task.
+    async fn start_server(&self) -> Result<Arc<Server>, StartError> {
         let exe = self
             .exe()
             .ok_or_else(|| ProviderError::NotInstalled(INSTALL_HINT.into()))?;
         let password = random_password();
+        // Everything that can fail without a process comes before the spawn.
+        let token = STANDARD.encode(format!("opencode:{password}"));
+        let mut headers = reqwest::header::HeaderMap::new();
+        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Basic {token}"))
+            .map_err(|_| ProviderError::Protocol("cabecera de acceso no válida".into()))?;
+        auth.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, auth);
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| ProviderError::Protocol("no se pudo crear el cliente HTTP".into()))?;
         let mut cmd = Command::new(exe);
         cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0", "--pure"])
             .current_dir(&self.workdir)
@@ -728,7 +730,13 @@ impl Inner {
         let mut child = procs::spawn_managed(cmd)
             .map_err(|e| ProviderError::Protocol(format!("no se pudo iniciar OpenCode: {e}")))?;
         let Some(stdout) = child.take_stdout() else {
-            return Err(ProviderError::Protocol("OpenCode sin salida".into()));
+            if child.kill().await.is_err() {
+                return Err(StartError {
+                    error: self.unconfirmed(),
+                    unconfirmed: true,
+                });
+            }
+            return Err(ProviderError::Protocol("OpenCode sin salida".into()).into());
         };
         if let Some(mut stderr) = child.take_stderr() {
             tokio::spawn(async move {
@@ -749,35 +757,25 @@ impl Inner {
         .flatten();
         let Some(base) = base else {
             if child.kill().await.is_err() {
-                self.stop_failed.store(true, Ordering::SeqCst);
-                return Err(self.unconfirmed());
+                return Err(StartError {
+                    error: self.unconfirmed(),
+                    unconfirmed: true,
+                });
             }
-            return Err(ProviderError::Protocol(
-                "OpenCode no indicó en qué puerto escucha".into(),
-            ));
+            return Err(
+                ProviderError::Protocol("OpenCode no indicó en qué puerto escucha".into()).into(),
+            );
         };
         // Keep draining stdout so the child never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
-        let token = STANDARD.encode(format!("opencode:{password}"));
-        let mut headers = reqwest::header::HeaderMap::new();
-        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Basic {token}"))
-            .map_err(|_| ProviderError::Protocol("cabecera de acceso no válida".into()))?;
-        auth.set_sensitive(true);
-        headers.insert(reqwest::header::AUTHORIZATION, auth);
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| ProviderError::Protocol("no se pudo crear el cliente HTTP".into()))?;
         let server = Arc::new(Server {
             child: Mutex::new(child),
             base,
             http,
+            #[cfg(test)]
+            stop_sim: None,
         });
-        *guard = Some(server.clone());
         Ok(server)
     }
 }
@@ -804,12 +802,9 @@ impl OpenCodeAdapter {
             inner: Arc::new(Inner {
                 workdir,
                 exe_override,
-                server: Mutex::new(None),
+                life: Lifecycle::new("el servidor de OpenCode"),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
-                stop_failed: AtomicBool::new(false),
-                #[cfg(test)]
-                stop_sim: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -928,7 +923,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         let _hold = self.inner.idle().hold();
-        if self.inner.stop_failed.load(Ordering::SeqCst) {
+        if self.inner.life.is_failed() {
             return Err(self.inner.unconfirmed());
         }
         if split_model_id(&request.model).is_none() {
@@ -947,7 +942,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             self.inner.stop().await;
         }
         // A failed stop wins over any result: nothing is known to be stopped.
-        if self.inner.stop_failed.load(Ordering::SeqCst) {
+        if self.inner.life.is_failed() {
             return Err(self.inner.unconfirmed());
         }
         let (text, usage) = result?;
@@ -1583,43 +1578,8 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn a_send_during_a_slow_failed_stop_waits_and_posts_nothing() {
-        let Some(node) = procs::find_executable(&["node"], &[]) else {
-            return;
-        };
-        if procs::adopt_current_process_into_job().is_err() {
-            return;
-        }
-        let Some((base, seen)) = http_stub(200).await else {
-            return;
-        };
-        let mut cmd = Command::new(node);
-        cmd.args(["-e", "setInterval(() => {}, 1000)"]);
-        let Ok(child) = procs::spawn_managed(cmd) else {
-            return;
-        };
-        let adapter = OpenCodeAdapter::with_executable(
-            std::env::temp_dir(),
-            PathBuf::from("Z:\\no\\existe\\opencode.exe"),
-        );
-        *adapter.inner.server.lock().await = Some(Arc::new(Server {
-            child: Mutex::new(child),
-            base,
-            http: reqwest::Client::new(),
-        }));
-        *adapter
-            .inner
-            .stop_sim
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((Duration::from_millis(400), true));
-        let inner = adapter.inner.clone();
-        let stopper = tokio::spawn(async move { inner.stop().await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let started = std::time::Instant::now();
-        let (tx, _rx) = mpsc::channel(16);
-        let request = ChatRequest {
+    fn test_request() -> ChatRequest {
+        ChatRequest {
             model: "opencode/big-pickle".into(),
             instructions: String::new(),
             context: String::new(),
@@ -1628,8 +1588,52 @@ mod tests {
                 content: "hola".into(),
             }],
             max_output_tokens: None,
+        }
+    }
+
+    /// An adapter (executable missing: it can never start a server) with a
+    /// registered server `base`, a real `node` child and a simulated stop.
+    fn adapter_with_server(base: String, sim: (Duration, bool)) -> Option<OpenCodeAdapter> {
+        let node = procs::find_executable(&["node"], &[])?;
+        procs::adopt_current_process_into_job().ok()?;
+        let mut cmd = Command::new(node);
+        cmd.args(["-e", "setInterval(() => {}, 1000)"]);
+        let child = procs::spawn_managed(cmd).ok()?;
+        let adapter = OpenCodeAdapter::with_executable(
+            std::env::temp_dir(),
+            PathBuf::from("Z:\\no\\existe\\opencode.exe"),
+        );
+        adapter.inner.life.install(Arc::new(Server {
+            child: Mutex::new(child),
+            base,
+            http: reqwest::Client::new(),
+            stop_sim: Some(sim),
+        }));
+        Some(adapter)
+    }
+
+    /// Nothing here may hang.
+    async fn within<F: std::future::Future>(f: F) -> F::Output {
+        match tokio::time::timeout(Duration::from_secs(30), f).await {
+            Ok(v) => v,
+            Err(_) => panic!("interbloqueo: no terminó a tiempo"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_during_a_slow_failed_stop_waits_and_posts_nothing() {
+        let Some((base, seen)) = http_stub(200).await else {
+            return;
         };
-        let r = adapter.send(request, tx, CancellationToken::new()).await;
+        let Some(adapter) = adapter_with_server(base, (Duration::from_millis(400), true)) else {
+            return;
+        };
+        let inner = adapter.inner.clone();
+        let stopper = tokio::spawn(async move { inner.stop().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(test_request(), tx, CancellationToken::new())).await;
         assert!(
             started.elapsed() >= Duration::from_millis(200),
             "el send debió esperar a la parada"
@@ -1645,6 +1649,92 @@ mod tests {
         );
         let lines = seen.lock().map(|l| l.clone()).unwrap_or_default();
         assert!(lines.is_empty(), "ninguna petición HTTP: {lines:?}");
+    }
+
+    /// (a) A send cancelled in the middle of a replacement whose slow stop then
+    /// fails: the failure is recorded anyway and nothing is started.
+    #[tokio::test]
+    async fn a_cancelled_send_during_a_failing_replacement_still_records_the_failure() {
+        // Nothing listens there: the health check fails and the server is replaced.
+        let Some(adapter) = adapter_with_server(
+            "http://127.0.0.1:1".into(),
+            (Duration::from_millis(400), true),
+        ) else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(test_request(), tx, cancel)).await;
+        assert!(matches!(r, Err(ProviderError::Cancelled)), "{r:?}");
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        // `StopUnconfirmed`, not `NotInstalled`: no new start was attempted.
+        assert!(matches!(
+            within(adapter.models()).await,
+            Err(ProviderError::StopUnconfirmed(_))
+        ));
+        assert!(adapter.inner.life.is_failed());
+    }
+
+    /// (b) A stop that never ends does not hang `shutdown()`: it returns within
+    /// its own deadline and the adapter stays failed.
+    #[tokio::test]
+    async fn shutdown_returns_within_its_deadline_when_the_stop_hangs() {
+        let Some(adapter) = adapter_with_server(
+            "http://127.0.0.1:1".into(),
+            (Duration::from_secs(60), false),
+        ) else {
+            return;
+        };
+        adapter
+            .inner
+            .life
+            .set_deadlines(Duration::from_millis(500), Duration::from_secs(120));
+        let started = std::time::Instant::now();
+        within(adapter.shutdown()).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(adapter.inner.life.is_failed());
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(test_request(), tx, CancellationToken::new())).await;
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))), "{r:?}");
+    }
+
+    /// (c) `shutdown()` while a send is waiting for a replacement stop: both end.
+    #[tokio::test]
+    async fn shutdown_and_a_send_that_is_stopping_both_finish() {
+        let Some(adapter) = adapter_with_server(
+            "http://127.0.0.1:1".into(),
+            (Duration::from_millis(300), false),
+        ) else {
+            return;
+        };
+        let adapter = Arc::new(adapter);
+        let sender = {
+            let adapter = adapter.clone();
+            tokio::spawn(async move {
+                let (tx, _rx) = mpsc::channel(16);
+                adapter
+                    .send(test_request(), tx, CancellationToken::new())
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        within(adapter.shutdown()).await;
+        let r = within(sender).await;
+        assert!(
+            matches!(
+                r,
+                Ok(Err(
+                    ProviderError::NotInstalled(_) | ProviderError::Cancelled
+                ))
+            ),
+            "{r:?}"
+        );
+        assert!(!adapter.inner.life.is_failed());
     }
 
     /// Live and read-only (starts `opencode serve`, lists models, sends nothing).
