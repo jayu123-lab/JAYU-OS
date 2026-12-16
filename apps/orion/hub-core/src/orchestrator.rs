@@ -1106,6 +1106,15 @@ impl Orchestrator {
         if stop_on_quota && outcome.as_ref().is_err_and(is_quota_error) {
             cancel.cancel();
         }
+        // Any `StopUnconfirmed`, at any point of the dispatch (models, quota,
+        // send...), means a process may still be alive: poison and keep the slot.
+        if matches!(
+            &outcome,
+            Err(HubError::Provider(ProviderError::StopUnconfirmed(_)))
+        ) {
+            stuck.store(true, Ordering::SeqCst);
+            self.poison(job.seat.provider);
+        }
         if stuck.load(Ordering::SeqCst) {
             // The adapter never returned: the slot is NOT given back.
             permit.forget();

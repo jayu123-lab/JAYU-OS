@@ -636,6 +636,9 @@ struct Inner {
     /// A server could not be confirmed dead. Sticky: the next `send` (and the
     /// one that saw it) reports `StopUnconfirmed`.
     stop_failed: AtomicBool,
+    /// Tests: simulated slow stop `(delay, fails)`.
+    #[cfg(test)]
+    stop_sim: std::sync::Mutex<Option<(Duration, bool)>>,
 }
 
 impl Inner {
@@ -666,25 +669,51 @@ impl Inner {
         })
     }
 
-    async fn stop(&self) {
-        let server = self.server.lock().await.take();
-        if let Some(s) = server
-            && !s.stop().await
+    /// Kills the process tree of one server and records a failure. Every stop
+    /// goes through here, with the `server` lock held by the caller.
+    async fn stop_server(&self, server: &Server) -> bool {
+        #[allow(unused_mut)]
+        let mut confirmed = server.stop().await;
+        #[cfg(test)]
         {
+            let sim = *self
+                .stop_sim
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((delay, fails)) = sim {
+                tokio::time::sleep(delay).await;
+                confirmed &= !fails;
+            }
+        }
+        if !confirmed {
             self.stop_failed.store(true, Ordering::SeqCst);
+        }
+        confirmed
+    }
+
+    /// The `server` lock is held for the WHOLE stop (including the wait for the
+    /// process tree to die): `server()`, and so every `send`, `models` and
+    /// `status` that arrives meanwhile, waits here and then sees `stop_failed`
+    /// instead of starting another server.
+    async fn stop(&self) {
+        let mut guard = self.server.lock().await;
+        if let Some(s) = guard.take() {
+            self.stop_server(&s).await;
         }
     }
 
     async fn server(self: &Arc<Self>) -> ProviderResult<Arc<Server>> {
         let mut guard = self.server.lock().await;
+        if self.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.unconfirmed());
+        }
         if let Some(s) = guard.as_ref() {
             if s.call(Method::GET, "/global/health", None).await.is_ok() {
                 return Ok(s.clone());
             }
-            let confirmed = s.stop().await;
+            let s = s.clone();
             *guard = None;
-            if !confirmed {
-                self.stop_failed.store(true, Ordering::SeqCst);
+            if !self.stop_server(&s).await {
                 return Err(self.unconfirmed());
             }
         }
@@ -779,6 +808,8 @@ impl OpenCodeAdapter {
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
                 stop_failed: AtomicBool::new(false),
+                #[cfg(test)]
+                stop_sim: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -1550,6 +1581,70 @@ mod tests {
                 Err(ProviderError::NotInstalled(_))
             ));
         });
+    }
+
+    #[tokio::test]
+    async fn a_send_during_a_slow_failed_stop_waits_and_posts_nothing() {
+        let Some(node) = procs::find_executable(&["node"], &[]) else {
+            return;
+        };
+        if procs::adopt_current_process_into_job().is_err() {
+            return;
+        }
+        let Some((base, seen)) = http_stub(200).await else {
+            return;
+        };
+        let mut cmd = Command::new(node);
+        cmd.args(["-e", "setInterval(() => {}, 1000)"]);
+        let Ok(child) = procs::spawn_managed(cmd) else {
+            return;
+        };
+        let adapter = OpenCodeAdapter::with_executable(
+            std::env::temp_dir(),
+            PathBuf::from("Z:\\no\\existe\\opencode.exe"),
+        );
+        *adapter.inner.server.lock().await = Some(Arc::new(Server {
+            child: Mutex::new(child),
+            base,
+            http: reqwest::Client::new(),
+        }));
+        *adapter
+            .inner
+            .stop_sim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Duration::from_millis(400), true));
+        let inner = adapter.inner.clone();
+        let stopper = tokio::spawn(async move { inner.stop().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let (tx, _rx) = mpsc::channel(16);
+        let request = ChatRequest {
+            model: "opencode/big-pickle".into(),
+            instructions: String::new(),
+            context: String::new(),
+            messages: vec![crate::provider::ChatMessage {
+                role: "user".into(),
+                content: "hola".into(),
+            }],
+            max_output_tokens: None,
+        };
+        let r = adapter.send(request, tx, CancellationToken::new()).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "el send debió esperar a la parada"
+        );
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))), "{r:?}");
+        let _ = stopper.await;
+        assert!(
+            matches!(
+                adapter.models().await,
+                Err(ProviderError::StopUnconfirmed(_))
+            ),
+            "models tampoco arranca nada"
+        );
+        let lines = seen.lock().map(|l| l.clone()).unwrap_or_default();
+        assert!(lines.is_empty(), "ninguna petición HTTP: {lines:?}");
     }
 
     /// Live and read-only (starts `opencode serve`, lists models, sends nothing).

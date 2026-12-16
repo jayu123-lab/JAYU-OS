@@ -137,31 +137,48 @@ mod job {
         Error(String),
     }
 
-    /// Test helper: is the process with this PID alive, and in ORION's job?
+    /// Test helper: a handle to a process, opened once and kept, so that a
+    /// later check cannot hit another process that reused the PID.
     #[cfg(test)]
-    pub fn pid_in_job(pid: u32) -> PidJob {
-        use windows::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        const STILL_ACTIVE: u32 = 259;
-        // SAFETY: plain Win32 calls; the handle is closed below.
-        unsafe {
-            let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                Ok(h) => h,
-                Err(e) => return PidJob::Error(format!("OpenProcess falló: {e}")),
+    pub struct ProcHandle(HANDLE);
+
+    #[cfg(test)]
+    impl ProcHandle {
+        pub fn open(pid: u32) -> Result<Self, String> {
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
+            // SAFETY: plain Win32 call; the handle is closed in `Drop`.
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .map(Self)
+                .map_err(|e| format!("OpenProcess falló: {e}"))
+        }
+
+        /// Alive and in ORION's job? Always asked on the kept handle.
+        pub fn state(&self) -> PidJob {
+            use windows::Win32::System::Threading::GetExitCodeProcess;
+            const STILL_ACTIVE: u32 = 259;
             let mut code = 0u32;
-            let outcome = match GetExitCodeProcess(h, &mut code) {
+            // SAFETY: the handle is valid until `Drop`; `code` is a local out-parameter.
+            match unsafe { GetExitCodeProcess(self.0, &mut code) } {
                 Err(e) => PidJob::Error(format!("GetExitCodeProcess falló: {e}")),
                 Ok(()) if code != STILL_ACTIVE => PidJob::Gone,
-                Ok(()) => match try_process_in_job(h) {
+                Ok(()) => match try_process_in_job(self.0) {
                     Ok(true) => PidJob::InJob,
                     Ok(false) => PidJob::NotInJob,
                     Err(e) => PidJob::Error(e),
                 },
-            };
-            let _ = CloseHandle(h);
-            outcome
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for ProcHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is valid and owned by us.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
         }
     }
 
@@ -725,31 +742,51 @@ mod tests {
         })
     }
 
-    /// Child half: joins the job, opens the browser, reports the browser PID.
+    /// Child half: joins the job, opens the browser on a one-time URL, reports
+    /// the browser PID and stays alive until the parent closes its stdin (so the
+    /// parent can open a handle to the browser while this process still exists).
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "abre el navegador; se lanza desde live_browser_survives_the_job"]
     async fn live_browser_child() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        if std::env::var_os("ORION_LIVE_BROWSER_CHILD").is_none() {
+        let Some(token) = std::env::var_os("ORION_LIVE_BROWSER_CHILD") else {
             return;
-        }
+        };
+        let token = token.to_string_lossy().into_owned();
         adopt_current_process_into_job().unwrap_or_else(|e| panic!("adopt: {e}"));
         assert!(job::current_process_in_job());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap_or_else(|e| panic!("bind: {e}"));
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-        let url = format!("http://127.0.0.1:{port}/orion-test");
-        open_in_browser(&url).unwrap_or_else(|e| panic!("open: {e}"));
-        let accepted = tokio::time::timeout(Duration::from_secs(40), listener.accept()).await;
-        let Ok(Ok((mut stream, peer))) = accepted else {
+        let path = format!("/orion-test/{token}");
+        open_in_browser(&format!("http://127.0.0.1:{port}{path}"))
+            .unwrap_or_else(|e| panic!("open: {e}"));
+        // Only a request for the unique path counts; anything else is dropped.
+        let wait = async {
+            loop {
+                let Ok((mut stream, peer)) = listener.accept().await else {
+                    return None;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let wanted = format!("GET {path} ");
+                if !head.starts_with(&wanted) {
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                return Some((stream, peer));
+            }
+        };
+        let Ok(Some((mut stream, peer))) =
+            tokio::time::timeout(Duration::from_secs(40), wait).await
+        else {
             println!("RESULT no_connection");
             return;
         };
         let pid = netstat_pid(peer.port(), port);
-        let mut buf = [0u8; 2048];
-        let _ = stream.read(&mut buf).await;
         let body = "<h1>ORION test</h1><p>Puedes cerrar esta pestana.</p>";
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -758,32 +795,46 @@ mod tests {
         let _ = stream.write_all(reply.as_bytes()).await;
         let _ = stream.shutdown().await;
         match pid {
-            Some(pid) => println!("RESULT pid={pid} in_job={:?}", job::pid_in_job(pid)),
+            Some(pid) => println!("RESULT pid={pid}"),
             None => println!("RESULT pid_unknown"),
         }
-        // Let the job close on exit (kill-on-close), like a crashed ORION.
+        // Stay alive until the parent has its handle (it closes our stdin), then
+        // exit and let the job close (kill-on-close), like a crashed ORION.
+        let _ = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        })
+        .await;
     }
 
-    /// Parent half: runs the child, then checks the browser outlived it.
+    /// Parent half: runs the child, opens a handle to the browser while the
+    /// child still lives, then checks on that handle that the browser outlived it.
     #[cfg(windows)]
     #[test]
     #[ignore = "abre el navegador del usuario; ejecutar a mano"]
     fn live_browser_survives_the_job() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
         let exe = std::env::current_exe().unwrap_or_else(|e| panic!("exe: {e}"));
-        let out = std::process::Command::new(exe)
+        let mut token_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
+        let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut child = std::process::Command::new(exe)
             .args([
                 "--ignored",
                 "--exact",
                 "procs::tests::live_browser_child",
                 "--nocapture",
             ])
-            .env("ORION_LIVE_BROWSER_CHILD", "1")
-            .output()
+            .env("ORION_LIVE_BROWSER_CHILD", &token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap_or_else(|e| panic!("child: {e}"));
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        println!("{text}");
-        let line = text
+        let stdout = child.stdout.take().unwrap_or_else(|| panic!("sin stdout"));
+        let line = BufReader::new(stdout)
             .lines()
+            .map_while(Result::ok)
             .find(|l| l.starts_with("RESULT"))
             .unwrap_or_else(|| panic!("sin RESULT"));
         println!("{line}");
@@ -792,15 +843,20 @@ mod tests {
             .find_map(|w| w.strip_prefix("pid="))
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("no se identificó el navegador: {line}"));
-        assert!(
-            line.contains("in_job=NotInJob"),
-            "el navegador está en el job: {line}"
-        );
-        // The opener (child) has exited and its job is closed: the browser lives.
-        std::thread::sleep(Duration::from_secs(2));
-        let state = job::pid_in_job(pid);
+        // The handle is taken BEFORE the child (the auxiliary process) ends and
+        // is the only thing used from here on: no reopening by PID.
+        let browser = job::ProcHandle::open(pid).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            state,
+            browser.state(),
+            job::PidJob::NotInJob,
+            "el navegador {pid} está en el job con el hijo vivo"
+        );
+        // Closing stdin lets the child end; its job closes with it.
+        drop(child.stdin.take());
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            browser.state(),
             job::PidJob::NotInJob,
             "el navegador {pid} no sigue vivo fuera del job"
         );

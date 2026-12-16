@@ -996,6 +996,9 @@ struct Inner {
     /// A process could not be confirmed dead. Sticky: `send` reports
     /// `StopUnconfirmed` from then on (the orchestrator blocks the provider).
     stop_failed: Arc<AtomicBool>,
+    /// Tests: simulated slow stop `(delay, fails)`.
+    #[cfg(test)]
+    stop_sim: StdMutex<Option<(Duration, bool)>>,
 }
 
 impl Inner {
@@ -1045,15 +1048,36 @@ impl Inner {
         })
     }
 
+    /// Stops one client. Every stop goes through here.
+    async fn stop_client(&self, client: &Client) {
+        client.stop().await;
+        #[cfg(test)]
+        {
+            let sim = *lock(&self.stop_sim);
+            if let Some((delay, fails)) = sim {
+                tokio::time::sleep(delay).await;
+                if fails {
+                    self.stop_failed.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// The `client` lock is held for the WHOLE stop (including the wait for the
+    /// process tree to die): `client()` and so every `send`, `models`... that
+    /// arrives meanwhile waits here and then sees `stop_failed`.
     async fn stop(&self) {
-        let client = self.client.lock().await.take();
-        if let Some(c) = client {
-            c.stop().await;
+        let mut guard = self.client.lock().await;
+        if let Some(c) = guard.take() {
+            self.stop_client(&c).await;
         }
     }
 
     async fn client(self: &Arc<Self>) -> ProviderResult<Arc<Client>> {
         let mut guard = self.client.lock().await;
+        if self.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.unconfirmed());
+        }
         if let Some(c) = guard.as_ref()
             && c.is_alive()
         {
@@ -1073,7 +1097,11 @@ impl Inner {
                     return Ok(client);
                 }
                 Ok(enabled) if attempt == 0 => {
-                    client.stop().await;
+                    self.stop_client(&client).await;
+                    // The first process is not confirmed dead: never start a second.
+                    if self.stop_failed.load(Ordering::SeqCst) {
+                        return Err(self.unconfirmed());
+                    }
                     let mut known = lock(&self.known_mcp);
                     for name in enabled {
                         if !known.contains(&name) {
@@ -1092,7 +1120,7 @@ impl Inner {
                     return Ok(client);
                 }
                 Err(e) => {
-                    client.stop().await;
+                    self.stop_client(&client).await;
                     return Err(self.stop_error_or(e));
                 }
             }
@@ -1167,7 +1195,7 @@ impl Inner {
         }
         .await;
         if let Err(e) = started {
-            client.stop().await;
+            self.stop_client(&client).await;
             return Err(self.stop_error_or(e));
         }
         Ok(client)
@@ -1216,6 +1244,8 @@ impl CodexAdapter {
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
                 stop_failed: Arc::default(),
+                #[cfg(test)]
+                stop_sim: StdMutex::new(None),
             }),
         }
     }
@@ -1233,6 +1263,8 @@ impl CodexAdapter {
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
                 stop_failed: Arc::default(),
+                #[cfg(test)]
+                stop_sim: StdMutex::new(None),
             }),
         }
     }
@@ -1250,6 +1282,8 @@ impl CodexAdapter {
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: prefix_args,
                 stop_failed: Arc::default(),
+                #[cfg(test)]
+                stop_sim: StdMutex::new(None),
             }),
         }
     }
@@ -1427,6 +1461,10 @@ impl ProviderAdapter for CodexAdapter {
             )
         })?;
         plan_guard(&limits)?;
+        // Re-read right before the turn: a stop may have failed meanwhile.
+        if self.inner.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.inner.unconfirmed());
+        }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         *lock(&client.subscriber) = Some(tx);
@@ -2244,7 +2282,7 @@ rl.on('line', (line) => {
     case 'initialize': return ok({ userAgent: 'fake' });
     case 'account/read': return ok({ account: { type: 'chatgpt', email: 'x@y.z', planType: 'plus' } });
     case 'account/rateLimits/read': return ok({ rateLimits: { primary: { usedPercent: 10, windowDurationMins: 300 }, credits: { hasCredits: false, unlimited: false, balance: '0' } } });
-    case 'config/read': return ok({ config: { web_search: 'disabled', features: {}, mcp_servers: {} } });
+    case 'config/read': return ok({ config: { web_search: 'disabled', features: {}, mcp_servers: mode === 'mcp' ? { foo: {} } : {} } });
     case 'experimentalFeature/list':
       return ok({ data: names.map((n) => ({ name: n, enabled: mode === 'unified' && n === 'unified_exec', stage: 'stable', defaultEnabled: true })), nextCursor: null });
     case 'mcpServerStatus/list': return ok({ data: [], nextCursor: null });
@@ -2393,6 +2431,49 @@ rl.on('line', (line) => {
         assert!(log.contains(&"experimentalFeature/list".to_owned()));
         assert!(log.contains(&"account/rateLimits/read".to_owned()));
         f.adapter.shutdown().await;
+    }
+
+    fn count(log: &[String], m: &str) -> usize {
+        log.iter().filter(|x| x.as_str() == m).count()
+    }
+
+    #[tokio::test]
+    async fn a_send_during_a_slow_failed_stop_waits_and_starts_nothing() {
+        let Some(f) = fake("normal") else { return };
+        f.adapter.status().await; // starts the server
+        assert_eq!(count(&f.logged(), "initialize"), 1);
+        *lock(&f.adapter.inner.stop_sim) = Some((Duration::from_millis(400), true));
+        let inner = f.adapter.inner.clone();
+        let stopper = tokio::spawn(async move { inner.stop().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let (tx, _rx) = mpsc::channel(16);
+        let r = f.adapter.send(req(), tx, CancellationToken::new()).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "el send debió esperar a la parada"
+        );
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))), "{r:?}");
+        let _ = stopper.await;
+        let log = f.logged();
+        assert_eq!(count(&log, "initialize"), 1, "no se arrancó otro servidor");
+        assert!(!log.contains(&"turn/start".to_owned()), "{log:?}");
+        assert!(matches!(
+            f.adapter.models().await,
+            Err(ProviderError::StopUnconfirmed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_before_the_relaunch_does_not_start_a_second_server() {
+        let Some(f) = fake("mcp") else { return };
+        *lock(&f.adapter.inner.stop_sim) = Some((Duration::from_millis(50), true));
+        let (tx, _rx) = mpsc::channel(16);
+        let r = f.adapter.send(req(), tx, CancellationToken::new()).await;
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))), "{r:?}");
+        let log = f.logged();
+        assert_eq!(count(&log, "initialize"), 1, "{log:?}");
+        assert!(!log.contains(&"turn/start".to_owned()), "{log:?}");
     }
 
     /// Live and read-only (no `turn/start`, no quota): needs Codex signed in.

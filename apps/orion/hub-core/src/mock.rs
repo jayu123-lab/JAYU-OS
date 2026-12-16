@@ -81,6 +81,7 @@ pub struct MockProvider {
     calls: AtomicUsize,
     last_request: Mutex<Option<ChatRequest>>,
     quota_exhausted: AtomicBool,
+    models_stop_unconfirmed: AtomicBool,
     delay: Mutex<Duration>,
     gauge: Mutex<Option<Arc<Gauge>>>,
     in_flight: AtomicUsize,
@@ -113,6 +114,7 @@ impl MockProvider {
             calls: AtomicUsize::new(0),
             last_request: Mutex::new(None),
             quota_exhausted: AtomicBool::new(false),
+            models_stop_unconfirmed: AtomicBool::new(false),
             delay: Mutex::new(Duration::ZERO),
             gauge: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
@@ -151,6 +153,11 @@ impl MockProvider {
     /// Makes `quota()` report the quota as already spent.
     pub fn set_quota_exhausted(&self, exhausted: bool) {
         self.quota_exhausted.store(exhausted, Ordering::SeqCst);
+    }
+
+    /// Makes `models()` fail with `StopUnconfirmed`.
+    pub fn set_models_stop_unconfirmed(&self, on: bool) {
+        self.models_stop_unconfirmed.store(on, Ordering::SeqCst);
     }
 
     /// Makes the `Ok` scenario report this (input, output) usage.
@@ -219,6 +226,11 @@ impl ProviderAdapter for MockProvider {
     }
 
     async fn models(&self) -> ProviderResult<Vec<ModelInfo>> {
+        if self.models_stop_unconfirmed.load(Ordering::SeqCst) {
+            return Err(ProviderError::StopUnconfirmed(
+                "MOCK: el proceso no se pudo parar".into(),
+            ));
+        }
         Ok(self.models.clone())
     }
 
