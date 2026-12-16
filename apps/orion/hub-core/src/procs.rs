@@ -535,6 +535,13 @@ impl SseParser {
 /// `PATHEXT` extensions on Windows. Never runs anything.
 #[must_use]
 pub fn find_executable(names: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_executables(names, extra_dirs).into_iter().next()
+}
+
+/// Every executable `find_executable` would see, in the same order (never
+/// runs anything, no duplicates). Lets a caller pick the first compatible one.
+#[must_use]
+pub fn find_executables(names: &[&str], extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = extra_dirs.to_vec();
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
@@ -552,17 +559,18 @@ pub fn find_executable(names: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf
     } else {
         vec![String::new()]
     };
+    let mut found: Vec<PathBuf> = Vec::new();
     for dir in &dirs {
         for name in names {
             for ext in &exts {
                 let candidate = dir.join(format!("{name}{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+                if candidate.is_file() && !found.contains(&candidate) {
+                    found.push(candidate);
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Opens an `http(s)` URL in the default browser. Other schemes are refused.

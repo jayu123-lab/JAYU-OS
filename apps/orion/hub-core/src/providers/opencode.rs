@@ -70,6 +70,20 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause between the health requests of a fresh server.
 const HEALTH_RETRY: Duration = Duration::from_millis(200);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Own deadline for the reply of `POST /session/{id}/message` (the model may
+/// think for minutes; every other call keeps `HTTP_TIMEOUT`).
+const MESSAGE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(300)
+};
+/// `opencode --version` must answer within this.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// The only major version of OpenCode ORION talks to (0.x is another program;
+/// 2.x has another architecture, without `serve`).
+const SUPPORTED_MAJOR: u64 = 1;
+/// A `retry` status past this attempt aborts the turn.
+const MAX_RETRY_ATTEMPT: u64 = 2;
 const LOGIN_INSTRUCTIONS: &str = "Abre una terminal y ejecuta `opencode auth login`; elige un \
     proveedor gratuito y termina el inicio de sesión. Después vuelve aquí y pulsa Actualizar.";
 
@@ -494,6 +508,117 @@ pub fn map_opencode_error(err: &Value) -> ProviderError {
     }
 }
 
+// ------------------------------------------------------ executable choice
+
+/// A parsed `--version` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub major: u64,
+    /// The text as printed, without a leading `v` ("1.18.31").
+    pub text: String,
+}
+
+/// Reads a version out of `opencode --version` ("1.18.31", "v0.0.55", or a
+/// line that contains one).
+#[must_use]
+pub fn parse_version(output: &str) -> Option<Version> {
+    output.split_whitespace().find_map(|tok| {
+        let t = tok.trim_start_matches(['v', 'V']);
+        let mut parts = t.split('.');
+        let major: u64 = parts.next()?.parse().ok()?;
+        // At least "major.minor", every numeric part made of digits.
+        let second = parts.next()?;
+        let digits = |p: &str| p.chars().take_while(char::is_ascii_digit).count();
+        if digits(second) == 0 || !t.is_ascii() {
+            return None;
+        }
+        Some(Version {
+            major,
+            text: t
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_owned(),
+        })
+    })
+}
+
+/// The executable ORION uses (path and, when known, its version).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExeInfo {
+    pub path: PathBuf,
+    pub version: Option<String>,
+}
+
+/// Result of looking at every candidate: the first compatible one and a line
+/// for each one discarded before it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExeChoice {
+    pub chosen: Option<ExeInfo>,
+    pub discarded: Vec<String>,
+}
+
+/// Pure selection. `probed` is each candidate in PATH order with the raw
+/// output of `--version` (`None`: it did not answer in time or failed). The
+/// first with major == `SUPPORTED_MAJOR` wins.
+#[must_use]
+pub fn select_executable(probed: &[(PathBuf, Option<String>)]) -> ExeChoice {
+    let mut discarded = Vec::new();
+    for (path, out) in probed {
+        let shown = path.display();
+        match out.as_deref().and_then(parse_version) {
+            Some(v) if v.major == SUPPORTED_MAJOR => {
+                return ExeChoice {
+                    chosen: Some(ExeInfo {
+                        path: path.clone(),
+                        version: Some(v.text),
+                    }),
+                    discarded,
+                };
+            }
+            Some(v) if v.major > SUPPORTED_MAJOR => {
+                discarded.push(format!("{shown}: {}, aún no compatible", v.text));
+            }
+            Some(v) => discarded.push(format!("{shown}: {}, no compatible", v.text)),
+            None => discarded.push(format!("{shown}: no informó su versión")),
+        }
+    }
+    ExeChoice {
+        chosen: None,
+        discarded,
+    }
+}
+
+/// Runs `<exe> --version` (no window, no stdin, 5 s, killed by its own PID tree).
+async fn probe_version(path: &std::path::Path) -> Option<String> {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version").current_dir(std::env::temp_dir());
+    let c = procs::run_capture(cmd, VERSION_TIMEOUT).await?;
+    c.success.then_some(c.stdout)
+}
+
+/// Probes the candidates in order and stops at the first compatible one.
+async fn resolve_candidates(candidates: Vec<PathBuf>) -> ExeChoice {
+    let mut probed: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for path in candidates {
+        let out = probe_version(&path).await;
+        probed.push((path, out));
+        let choice = select_executable(&probed);
+        if choice.chosen.is_some() {
+            return choice;
+        }
+    }
+    select_executable(&probed)
+}
+
+/// "Ejecutable: <ruta> · versión <x>" for the settings card.
+fn exe_line(info: &ExeInfo, server_version: Option<&str>) -> String {
+    let v = info
+        .version
+        .as_deref()
+        .or(server_version)
+        .unwrap_or("desconocida");
+    format!("Ejecutable: {} · versión {v}", info.path.display())
+}
+
 /// What to do after one SSE event.
 #[derive(Debug, PartialEq)]
 pub enum OcStep {
@@ -514,6 +639,8 @@ pub struct OcAcc {
     part_types: HashMap<String, String>,
     roles: HashMap<String, String>,
     pub streamed: String,
+    /// Version of the OpenCode executable (for messages).
+    version: Option<String>,
 }
 
 impl OcAcc {
@@ -524,7 +651,15 @@ impl OcAcc {
             part_types: HashMap::new(),
             roles: HashMap::new(),
             streamed: String::new(),
+            version: None,
         }
+    }
+
+    /// Adds the executable version shown in the free-tier message.
+    #[must_use]
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
     }
 
     pub fn feed(&mut self, ev: &Value) -> OcStep {
@@ -584,6 +719,7 @@ impl OcAcc {
             "question.asked" | "question.v2.asked" => {
                 OcStep::RejectQuestion(id_of("id").unwrap_or_default())
             }
+            "session.status" => retry_step(props.get("status"), self.version.as_deref()),
             "session.error" => match props.get("error") {
                 Some(e) => OcStep::Failed(map_opencode_error(e)),
                 None => OcStep::Failed(ProviderError::Protocol("OpenCode informó un error".into())),
@@ -591,6 +727,40 @@ impl OcAcc {
             _ => OcStep::Continue,
         }
     }
+}
+
+/// Reaction to `session.status`. OpenCode retries a failing request forever;
+/// ORION never follows an offered subscription and gives up early.
+fn retry_step(status: Option<&Value>, version: Option<&str>) -> OcStep {
+    let Some(status) = status.filter(|s| s.get("type").and_then(Value::as_str) == Some("retry"))
+    else {
+        return OcStep::Continue;
+    };
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_owned();
+    let message = text(status.get("message"));
+    let action = status.get("action");
+    let reason = text(action.and_then(|a| a.get("reason")));
+    if reason == "free_tier_limit" || message.to_lowercase().contains("free usage exceeded") {
+        let from = version.map_or(String::new(), |v| format!(" ({v})"));
+        return OcStep::Failed(ProviderError::QuotaExhausted(format!(
+            "OpenCode rechaza el uso gratuito desde esta versión{from}. La app de escritorio de \
+             OpenCode 2.x sí responde con el mismo modelo; ORION todavía no es compatible con la \
+             CLI 2.x. ORION no se suscribe ni paga."
+        )));
+    }
+    let attempt = status.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+    if attempt > MAX_RETRY_ATTEMPT {
+        let shown: String = redact(&message).chars().take(200).collect();
+        let shown = if shown.trim().is_empty() {
+            "sin detalle".to_owned()
+        } else {
+            shown
+        };
+        return OcStep::Failed(ProviderError::Protocol(format!(
+            "OpenCode no consiguió responder tras varios intentos: {shown}"
+        )));
+    }
+    OcStep::Continue
 }
 
 /// Final text, usage and error from the `POST /session/{id}/message` reply.
@@ -635,6 +805,8 @@ struct Server {
     child: Mutex<ManagedChild>,
     base: String,
     http: reqwest::Client,
+    /// Version of the executable that runs this server, when known.
+    exe_version: Option<String>,
     /// Tests: simulated slow stop `(delay, fails)`.
     #[cfg(test)]
     stop_sim: Option<(Duration, bool)>,
@@ -668,22 +840,47 @@ impl Server {
         path: &str,
         body: Option<&Value>,
     ) -> ProviderResult<Value> {
+        self.call_with(
+            method,
+            path,
+            body,
+            HTTP_TIMEOUT,
+            "OpenCode no respondió a tiempo".into(),
+        )
+        .await
+    }
+
+    /// Like `call`, with its own deadline and the text of a timeout.
+    async fn call_with(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+        timeout_msg: String,
+    ) -> ProviderResult<Value> {
         let mut rb = self
             .http
             .request(method, format!("{}{path}", self.base))
-            .timeout(HTTP_TIMEOUT);
+            .timeout(timeout);
         if let Some(b) = body {
             rb = rb.json(b);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|_| ProviderError::Protocol("el servidor de OpenCode no responde".into()))?;
+        let resp = rb.send().await.map_err(|e| {
+            if e.is_timeout() && !e.is_connect() {
+                ProviderError::Protocol(timeout_msg.clone())
+            } else {
+                ProviderError::Protocol("no se pudo conectar con el servidor de OpenCode".into())
+            }
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|_| ProviderError::Protocol("respuesta de OpenCode ilegible".into()))?;
+        let text = resp.text().await.map_err(|e| {
+            if e.is_timeout() {
+                ProviderError::Protocol(timeout_msg.clone())
+            } else {
+                ProviderError::Protocol("respuesta de OpenCode ilegible".into())
+            }
+        })?;
         if !status.is_success() {
             return Err(ProviderError::Http {
                 status: status.as_u16(),
@@ -707,6 +904,8 @@ fn random_password() -> String {
 struct Inner {
     workdir: PathBuf,
     exe_override: Option<PathBuf>,
+    /// The compatible executable found on PATH, reused by every operation.
+    exe_cache: Mutex<Option<ExeInfo>>,
     /// Start and stop of the server, in detached tasks (see `lifecycle`).
     life: Arc<Lifecycle<Server>>,
     turn_lock: Mutex<()>,
@@ -718,11 +917,34 @@ impl Inner {
         self.life.unconfirmed()
     }
 
-    fn exe(&self) -> Option<PathBuf> {
+    /// The executable to use, chosen once (first compatible on PATH) and kept.
+    /// `Err` lists the candidates that were discarded (empty: none found).
+    async fn exe_info(&self) -> Result<ExeInfo, Vec<String>> {
         if let Some(p) = &self.exe_override {
-            return p.is_file().then(|| p.clone());
+            return if p.is_file() {
+                Ok(ExeInfo {
+                    path: p.clone(),
+                    version: None,
+                })
+            } else {
+                Err(Vec::new())
+            };
         }
-        procs::find_executable(&["opencode"], &[])
+        let mut cache = self.exe_cache.lock().await;
+        if let Some(info) = cache.as_ref().filter(|i| i.path.is_file()) {
+            return Ok(info.clone());
+        }
+        let choice = resolve_candidates(procs::find_executables(&["opencode"], &[])).await;
+        match choice.chosen {
+            Some(info) => {
+                *cache = Some(info.clone());
+                Ok(info)
+            }
+            None => {
+                *cache = None;
+                Err(choice.discarded)
+            }
+        }
     }
 
     fn idle(self: &Arc<Self>) -> &IdleTimer {
@@ -779,9 +1001,11 @@ impl Inner {
     /// where it is owned, and the result says whether its death is confirmed.
     async fn start_server(&self) -> Result<Arc<Server>, StartError> {
         let deadline = tokio::time::Instant::now() + START_BUDGET;
-        let exe = self
-            .exe()
-            .ok_or_else(|| ProviderError::NotInstalled(INSTALL_HINT.into()))?;
+        let exe_info = self
+            .exe_info()
+            .await
+            .map_err(|_| ProviderError::NotInstalled(INSTALL_HINT.into()))?;
+        let (exe, exe_version) = (exe_info.path, exe_info.version);
         let password = random_password();
         // Everything that can fail without a process comes before the spawn.
         let token = STANDARD.encode(format!("opencode:{password}"));
@@ -854,6 +1078,7 @@ impl Inner {
             child: Mutex::new(child),
             base,
             http,
+            exe_version,
             #[cfg(test)]
             stop_sim: None,
         });
@@ -883,6 +1108,7 @@ impl OpenCodeAdapter {
             inner: Arc::new(Inner {
                 workdir,
                 exe_override,
+                exe_cache: Mutex::new(None),
                 life: Lifecycle::new("el servidor de OpenCode"),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
@@ -915,15 +1141,23 @@ impl ProviderAdapter for OpenCodeAdapter {
 
     async fn status(&self) -> ProviderStatus {
         let id = self.id();
-        if self.inner.exe().is_none() {
-            return ProviderStatus {
-                provider: id,
-                auth: AuthState::NotInstalled {
-                    hint: INSTALL_HINT.into(),
-                },
-                detail: None,
-            };
-        }
+        let exe = match self.inner.exe_info().await {
+            Ok(e) => e,
+            Err(discarded) => {
+                return ProviderStatus {
+                    provider: id,
+                    auth: AuthState::NotInstalled {
+                        hint: INSTALL_HINT.into(),
+                    },
+                    detail: (!discarded.is_empty()).then(|| {
+                        format!(
+                            "Ejecutable no compatible. Descartados: {}",
+                            discarded.join("; ")
+                        )
+                    }),
+                };
+            }
+        };
         self.inner.idle().touch();
         let unknown = |reason: String| ProviderStatus {
             provider: id,
@@ -936,7 +1170,7 @@ impl ProviderAdapter for OpenCodeAdapter {
                 return ProviderStatus {
                     provider: id,
                     auth: AuthState::NotInstalled { hint },
-                    detail: None,
+                    detail: Some(exe_line(&exe, None)),
                 };
             }
             Err(e) => return unknown(e.to_string()),
@@ -962,12 +1196,12 @@ impl ProviderAdapter for OpenCodeAdapter {
         ProviderStatus {
             provider: id,
             auth,
-            detail: version.map(|v| format!("OpenCode {v}")),
+            detail: Some(exe_line(&exe, version.as_deref())),
         }
     }
 
     async fn connect(&self) -> ProviderResult<ConnectFlow> {
-        if self.inner.exe().is_none() {
+        if self.inner.exe_info().await.is_err() {
             return Err(ProviderError::NotInstalled(INSTALL_HINT.into()));
         }
         Ok(ConnectFlow::Manual {
@@ -1218,14 +1452,23 @@ async fn stream_session(
     }
     let mut stream = sse.bytes_stream();
     let mut parser = SseParser::default();
-    let mut acc = OcAcc::new(session_id);
+    let mut acc = OcAcc::new(session_id).with_version(server.exe_version.clone());
 
     let message_path = format!("/session/{session_id}/message");
     // Lazy on purpose: the check runs at the first poll, right before the
     // request is written, with no await in between.
     let post = async {
         ensure_current(life, server)?;
-        server.call(Method::POST, &message_path, Some(body)).await
+        let secs = MESSAGE_TIMEOUT.as_secs();
+        server
+            .call_with(
+                Method::POST,
+                &message_path,
+                Some(body),
+                MESSAGE_TIMEOUT,
+                format!("OpenCode no terminó la respuesta en {secs} s"),
+            )
+            .await
     };
     tokio::pin!(post);
 
@@ -1822,6 +2065,7 @@ mod tests {
             child: Mutex::new(child),
             base,
             http: reqwest::Client::new(),
+            exe_version: Some("1.18.31".into()),
             stop_sim: Some(sim),
         }));
         Some(adapter)
@@ -2036,6 +2280,8 @@ mod tests {
                     {
                         let head = "HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(head.as_bytes()).await;
+                        // Events to push right away (before the stream is held open).
+                        let _ = stream.write_all(r.body.as_bytes()).await;
                         if let Some(gate) = &r.gate {
                             gate.notified().await;
                         }
@@ -2299,6 +2545,232 @@ mod tests {
             "{r:?}"
         );
         assert!(lines_of(&seen).iter().all(|l| !l.starts_with("POST")));
+    }
+
+    #[test]
+    fn versions_are_parsed_and_old_majors_rejected() {
+        assert_eq!(
+            parse_version("1.18.31\n").map(|v| (v.major, v.text)),
+            Some((1, "1.18.31".into()))
+        );
+        assert_eq!(
+            parse_version("v0.0.55").map(|v| (v.major, v.text)),
+            Some((0, "0.0.55".into()))
+        );
+        assert_eq!(
+            parse_version("opencode version 2.0.1-beta.3").map(|v| v.major),
+            Some(2)
+        );
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("hola mundo"), None);
+        assert_eq!(parse_version("7"), None);
+        let two = select_executable(&probed(&[("c\\opencode.exe", Some("2.5.1"))]));
+        assert_eq!(two.chosen, None);
+        assert!(
+            two.discarded[0].contains("2.5.1, aún no compatible"),
+            "{:?}",
+            two.discarded
+        );
+    }
+
+    fn probed(items: &[(&str, Option<&str>)]) -> Vec<(PathBuf, Option<String>)> {
+        items
+            .iter()
+            .map(|(p, o)| (PathBuf::from(p), o.map(str::to_owned)))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_compatible_executable_wins_and_the_old_one_is_listed() {
+        let choice = select_executable(&probed(&[
+            ("C:\\go\\bin\\opencode.exe", Some("v0.0.55")),
+            ("C:\\choco\\bin\\opencode.exe", Some("1.18.31\n")),
+            ("C:\\otro\\opencode.exe", Some("1.20.0")),
+        ]));
+        assert_eq!(
+            choice.chosen,
+            Some(ExeInfo {
+                path: PathBuf::from("C:\\choco\\bin\\opencode.exe"),
+                version: Some("1.18.31".into())
+            })
+        );
+        assert_eq!(choice.discarded.len(), 1);
+        assert!(
+            choice.discarded[0].contains("0.0.55, no compatible"),
+            "{:?}",
+            choice.discarded
+        );
+    }
+
+    #[test]
+    fn only_incompatible_or_silent_executables_choose_nothing() {
+        let choice = select_executable(&probed(&[
+            ("a\\opencode.exe", Some("0.0.55")),
+            ("b\\opencode.exe", None),
+        ]));
+        assert_eq!(choice.chosen, None);
+        assert_eq!(choice.discarded.len(), 2);
+        assert!(choice.discarded[0].contains("0.0.55, no compatible"));
+        assert!(choice.discarded[1].contains("no informó su versión"));
+        assert_eq!(select_executable(&[]).discarded.len(), 0);
+    }
+
+    #[test]
+    fn the_executable_line_shows_path_and_version() {
+        let info = ExeInfo {
+            path: PathBuf::from("C:\\x\\opencode.exe"),
+            version: Some("1.18.31".into()),
+        };
+        assert_eq!(
+            exe_line(&info, None),
+            "Ejecutable: C:\\x\\opencode.exe · versión 1.18.31"
+        );
+        let no_v = ExeInfo {
+            path: PathBuf::from("o"),
+            version: None,
+        };
+        assert!(exe_line(&no_v, Some("1.2.3")).ends_with("versión 1.2.3"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn probing_skips_the_old_binary_and_keeps_the_good_one() {
+        procs::adopt_current_process_into_job().unwrap_or_else(|e| panic!("job: {e}"));
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let mk = |name: &str, ver: &str| -> Option<PathBuf> {
+            let d = dir.path().join(name);
+            std::fs::create_dir_all(&d).ok()?;
+            let f = d.join("opencode.cmd");
+            std::fs::write(&f, format!("@echo off\r\necho {ver}\r\n")).ok()?;
+            Some(f)
+        };
+        let (Some(old), Some(good)) = (mk("go", "0.0.55"), mk("choco", "1.18.31")) else {
+            return;
+        };
+        let choice = within(resolve_candidates(vec![old.clone(), good.clone()])).await;
+        assert_eq!(choice.chosen.map(|c| c.path), Some(good));
+        assert_eq!(choice.discarded.len(), 1);
+        assert!(
+            choice.discarded[0].contains("0.0.55, no compatible"),
+            "{:?}",
+            choice.discarded
+        );
+        let only_old = within(resolve_candidates(vec![old])).await;
+        assert!(only_old.chosen.is_none());
+    }
+
+    const FREE_LIMIT_EVENT: &str = r#"{"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"retry","attempt":1,"message":"Free usage exceeded, subscribe to Go","action":{"reason":"free_tier_limit","provider":"opencode","title":"Free limit reached","message":"Subscribe to OpenCode Go to continue. $10/month."}}}}"#;
+
+    #[test]
+    fn a_free_tier_retry_is_a_quota_error_and_other_retries_are_capped() {
+        let mut acc = OcAcc::new("ses_1").with_version(Some("1.18.31".into()));
+        let ev: Value = serde_json::from_str(FREE_LIMIT_EVENT).unwrap_or_default();
+        match acc.feed(&ev) {
+            OcStep::Failed(ProviderError::QuotaExhausted(m)) => {
+                assert!(m.contains("desde esta versión (1.18.31)"), "{m}");
+                assert!(m.contains("CLI 2.x"), "{m}");
+                assert!(m.contains("no se suscribe ni paga"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Same message without the action: still the free limit.
+        let by_text = json!({"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"retry","attempt":1,"message":"Free usage exceeded"}}});
+        assert!(matches!(
+            acc.feed(&by_text),
+            OcStep::Failed(ProviderError::QuotaExhausted(_))
+        ));
+        // Another session is ignored.
+        let other = json!({"type":"session.status","properties":{"sessionID":"ses_9","status":{"type":"retry","attempt":9,"message":"x"}}});
+        assert_eq!(acc.feed(&other), OcStep::Continue);
+        // busy / idle are not retries.
+        let busy = json!({"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"busy"}}});
+        assert_eq!(acc.feed(&busy), OcStep::Continue);
+        // A generic retry is allowed twice, then it fails with a trimmed message.
+        let retry = |n: u64| json!({"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"retry","attempt":n,"message":"overloaded sk-abcdefghijklmnopqrstuvwxyz"}}});
+        assert_eq!(acc.feed(&retry(1)), OcStep::Continue);
+        assert_eq!(acc.feed(&retry(2)), OcStep::Continue);
+        match acc.feed(&retry(3)) {
+            OcStep::Failed(ProviderError::Protocol(m)) => {
+                assert!(
+                    m.contains("overloaded") && !m.contains("abcdefghijklmnop"),
+                    "{m}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Routes of a whole turn whose message POST never answers; `events` is
+    /// what the SSE stream emits (and then stays open until `held` is used).
+    fn hung_turn_routes(events: String, held: &Arc<tokio::sync::Notify>) -> Vec<Route> {
+        let mut event = route("GET /event", 200, events);
+        event.gate = Some(held.clone());
+        event.hold_open = true;
+        let mut message = route("POST /session/ses_1/message", 200, "{}");
+        message.gate = Some(held.clone());
+        vec![
+            route("GET /global/health", 200, HEALTHY),
+            route("GET /config/providers", 200, catalog_with(0.0, 0.0)),
+            event,
+            message,
+            route("POST /session/ses_1/abort", 200, "true"),
+            route("DELETE /session/ses_1", 200, "true"),
+            route("POST /session", 200, r#"{"id":"ses_1"}"#),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_free_limit_stops_the_turn_at_once_and_aborts_the_session() {
+        let held = Arc::new(tokio::sync::Notify::new());
+        let events = format!("data: {FREE_LIMIT_EVENT}\n\n");
+        let Some((base, seen)) = route_stub(hung_turn_routes(events, &held)).await else {
+            return;
+        };
+        let Some(adapter) = adapter_with_server(base, (Duration::ZERO, false)) else {
+            return;
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let started = std::time::Instant::now();
+        let r = within(adapter.send(test_request(), tx, CancellationToken::new())).await;
+        assert!(matches!(r, Err(ProviderError::QuotaExhausted(_))), "{r:?}");
+        assert!(started.elapsed() < MESSAGE_TIMEOUT, "no esperó al plazo");
+        let lines = lines_of(&seen);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("POST /session/ses_1/abort")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("DELETE /session/ses_1")),
+            "{lines:?}"
+        );
+        adapter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_that_never_finishes_times_out_clearly_and_aborts() {
+        let held = Arc::new(tokio::sync::Notify::new());
+        let Some((base, seen)) = route_stub(hung_turn_routes(String::new(), &held)).await else {
+            return;
+        };
+        let Some(adapter) = adapter_with_server(base, (Duration::ZERO, false)) else {
+            return;
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(test_request(), tx, CancellationToken::new())).await;
+        assert!(
+            matches!(&r, Err(ProviderError::Protocol(m)) if m.contains("no terminó la respuesta en 3 s")),
+            "{r:?}"
+        );
+        let lines = lines_of(&seen);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("POST /session/ses_1/abort")),
+            "{lines:?}"
+        );
+        adapter.shutdown().await;
     }
 
     /// A fake `opencode` for Windows: prints the listening line of `port`

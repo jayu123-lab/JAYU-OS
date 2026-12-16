@@ -67,6 +67,8 @@ const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const REQUIRED_SCOPE: &str = "chatgpt.tokens.use.direct";
 const CALLBACK_PATH: &str = "/auth/callback";
+/// Short, one-use entry the browser is opened on (see `wait_for_callback_with`).
+const START_PATH: &str = "/auth/start";
 const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
 const AGENT_NAME: &str = "JAYU ORION AI HUB";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -96,6 +98,18 @@ fn random_b64url(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// `bytes` random bytes as lowercase hex.
+fn random_hex(bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf.iter()
+        .fold(String::with_capacity(bytes * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// PKCE S256 challenge.
@@ -419,6 +433,55 @@ pub fn decide_callback(
     }))
 }
 
+/// The one-use jump to the real authorization URL. `explorer.exe` mangles a
+/// long OAuth URL (it opens Documents), so ORION opens this short loopback URL
+/// instead and the listener redirects to `location`.
+pub struct StartGate {
+    /// Random key of the short URL (32 hex digits).
+    pub key: String,
+    /// Official authorization URL the browser is sent to.
+    pub location: String,
+}
+
+/// True when `head` is a well-formed `GET /auth/start?k=<key>` for this
+/// listener (exact host, one `k`, key equal in constant time).
+#[must_use]
+pub fn is_start_request(head: &str, port: u16, key: &str) -> bool {
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split(' ');
+    let (Some("GET"), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let host = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim().to_owned());
+    if host.as_deref() != Some(&format!("127.0.0.1:{port}")) {
+        return false;
+    }
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1:{port}{target}")) else {
+        return false;
+    };
+    if url.path() != START_PATH {
+        return false;
+    }
+    let keys: Vec<String> = url
+        .query_pairs()
+        .filter(|(n, _)| n == "k")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    keys.len() == 1 && !key.is_empty() && constant_time_eq(keys[0].as_bytes(), key.as_bytes())
+}
+
+/// `302` to `location`, with no body and nothing cached.
+fn redirect_response(location: &str) -> String {
+    format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
 const CALLBACK_SCRIPT: &str = "history.replaceState(null, \"\", \"/auth/complete\");";
 
 fn http_response(status: u16, reason: &str, html: &str) -> String {
@@ -480,6 +543,25 @@ pub async fn wait_for_callback(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> ProviderResult<CallbackResult> {
+    wait_for_callback_with(listener, state, saved_client_id, timeout, cancel, None).await
+}
+
+/// Like `wait_for_callback`; with a `start` gate it also serves
+/// `GET /auth/start?k=<key>` ONCE (302 to the authorization URL) until the
+/// callback arrives. Any other key, path or second use is a plain 404, and the
+/// callback validations are untouched.
+///
+/// # Errors
+/// `Cancelled`, `AuthFailed` (timeout or provider error).
+pub async fn wait_for_callback_with(
+    listener: &TcpListener,
+    state: &str,
+    saved_client_id: Option<&str>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    start: Option<StartGate>,
+) -> ProviderResult<CallbackResult> {
+    let mut start = start;
     let port = listener
         .local_addr()
         .map_err(|_| ProviderError::AuthFailed("el receptor local no está disponible".into()))?
@@ -502,6 +584,15 @@ pub async fn wait_for_callback(
         let Some(head) = read_head(&mut stream).await else {
             continue;
         };
+        if let Some(gate) = start.as_ref()
+            && is_start_request(&head, port, &gate.key)
+        {
+            let reply = redirect_response(&gate.location);
+            start = None; // one use
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
         let decision = decide_callback(&head, port, state, saved_client_id);
         let reply = match &decision {
             CallbackDecision::NotFound => http_response(404, "Not Found", "Not found"),
@@ -1260,7 +1351,14 @@ impl ProviderAdapter for GptAdapter {
             &pkce_challenge(&verifier),
         )
         .map_err(ProviderError::Protocol)?;
-        (inner.opener)(&url)
+        // A long OAuth URL is mangled by `explorer.exe` (it opens Documents):
+        // the browser gets a short loopback URL that redirects to the real one.
+        let start = StartGate {
+            key: random_hex(16),
+            location: url.clone(),
+        };
+        let start_url = format!("http://127.0.0.1:{port}{START_PATH}?k={}", start.key);
+        (inner.opener)(&start_url)
             .map_err(|e| ProviderError::Protocol(format!("no se pudo abrir el navegador: {e}")))?;
 
         let cancel = CancellationToken::new();
@@ -1268,9 +1366,15 @@ impl ProviderAdapter for GptAdapter {
         let task_inner = inner.clone();
         tokio::spawn(async move {
             let outcome = async {
-                let cb =
-                    wait_for_callback(&listener, &state, saved.as_deref(), LOGIN_TIMEOUT, &cancel)
-                        .await?;
+                let cb = wait_for_callback_with(
+                    &listener,
+                    &state,
+                    saved.as_deref(),
+                    LOGIN_TIMEOUT,
+                    &cancel,
+                    Some(start),
+                )
+                .await?;
                 drop(listener);
                 task_inner
                     .finish_login(generation, &disc, cb, &redirect_uri, &verifier, &nonce)
@@ -1861,6 +1965,114 @@ mod tests {
                 client_id: "cid_9".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn start_url_redirects_once_and_the_callback_still_validates_state() {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)).await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let key = random_hex(16);
+        assert_eq!(key.len(), 32);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        let official = "https://auth.openai.com/oauth/authorize?client_id=c&state=STATE";
+        let gate = StartGate {
+            key: key.clone(),
+            location: official.into(),
+        };
+        let cancel = CancellationToken::new();
+        let waiter = tokio::spawn(async move {
+            wait_for_callback_with(
+                &listener,
+                "STATE",
+                None,
+                Duration::from_secs(10),
+                &cancel,
+                Some(gate),
+            )
+            .await
+        });
+        let port = addr.port();
+        let call = |target: String| async move {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await else {
+                return String::new();
+            };
+            let req = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            let _ = s.write_all(req.as_bytes()).await;
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out).await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        // Wrong key, missing key, other path: 404 and nothing is consumed.
+        let wrong = format!("/auth/start?k={}", "0".repeat(32));
+        assert!(call(wrong).await.starts_with("HTTP/1.1 404"));
+        assert!(call("/auth/start".into()).await.starts_with("HTTP/1.1 404"));
+        assert!(
+            call(format!("/auth/other?k={key}"))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            call(format!("/auth/start?k={key}&k={key}"))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        // The right key: 302 to the official URL, nothing sensitive in the body.
+        let ok = call(format!("/auth/start?k={key}")).await;
+        assert!(ok.starts_with("HTTP/1.1 302"), "{ok}");
+        assert!(ok.contains(&format!("Location: {official}\r\n")), "{ok}");
+        assert!(ok.contains("Cache-Control: no-store") && ok.contains("Content-Length: 0"));
+        // Second time: 404.
+        assert!(
+            call(format!("/auth/start?k={key}"))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        // The callback validations are intact.
+        assert!(
+            call("/auth/callback?code=X&state=WRONG".into())
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        let good = call("/auth/callback?code=C&state=STATE&client_id=cid_9".into()).await;
+        assert!(good.starts_with("HTTP/1.1 200"));
+        let Ok(Ok(result)) = waiter.await else {
+            panic!("callback")
+        };
+        assert_eq!(result.code, "C");
+    }
+
+    #[test]
+    fn start_requests_need_exact_host_and_key() {
+        let head = |t: &str, host: &str| format!("GET {t} HTTP/1.1\r\nHost: {host}");
+        assert!(is_start_request(
+            &head("/auth/start?k=ab", "127.0.0.1:5000"),
+            5000,
+            "ab"
+        ));
+        assert!(!is_start_request(
+            &head("/auth/start?k=ab", "evil.example"),
+            5000,
+            "ab"
+        ));
+        assert!(!is_start_request(
+            &head("/auth/start?k=abc", "127.0.0.1:5000"),
+            5000,
+            "ab"
+        ));
+        assert!(!is_start_request(
+            &head("/auth/start?k=", "127.0.0.1:5000"),
+            5000,
+            ""
+        ));
+        assert!(!is_start_request(
+            "POST /auth/start?k=ab HTTP/1.1\r\nHost: 127.0.0.1:5000",
+            5000,
+            "ab"
+        ));
     }
 
     #[tokio::test]

@@ -101,7 +101,7 @@ async function viewCuentas(el, onChange) {
       const a = statusBadge(st);
       const info = h('div', { class: 'meta' });
       for (const k of ['account', 'plan', 'hint', 'reason', 'detail']) if (st.auth && st.auth[k]) info.appendChild(h('div', { text: `${LABELS[k]}: ${st.auth[k]}` }));
-      if (st.detail) info.appendChild(h('div', { text: `Conexión: ${st.detail}` }));
+      if (st.detail) info.appendChild(h('div', { text: /^Ejecutable/.test(st.detail) ? st.detail : `Conexión: ${st.detail}` }));
       const actions = h('div', { class: 'row' });
       const slot = h('div', { class: 'note' });
       const s = st.auth && st.auth.state;
