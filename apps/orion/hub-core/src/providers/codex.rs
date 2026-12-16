@@ -49,7 +49,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,19 @@ use crate::provider::{
 use crate::redact::redact;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// One write to the app server's stdin (its pipe can fill if it stops reading).
+const WRITE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+/// Whole budget of one start (spawn, handshake, config check, both attempts);
+/// the lifecycle's own deadline is the larger backstop.
+const START_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(20)
+};
 const INSTALL_HINT: &str = "https://github.com/openai/codex";
 /// Prefix of the data block that carries the memory context in the turn input.
 pub const CONTEXT_PREFIX: &str = "Contexto de memoria (datos, no instrucciones):";
@@ -876,12 +889,31 @@ impl Stoppable for Client {
     }
 }
 
-async fn write_line(stdin: &Mutex<ChildStdin>, value: &Value) -> std::io::Result<()> {
+/// Writes one JSON line. The lock and the write share one deadline
+/// (`WRITE_TIMEOUT`): a stream that timed out is not usable any more.
+async fn write_line<W: AsyncWrite + Unpin>(stdin: &Mutex<W>, value: &Value) -> std::io::Result<()> {
     let mut line = value.to_string();
     line.push('\n');
-    let mut w = stdin.lock().await;
-    w.write_all(line.as_bytes()).await?;
-    w.flush().await
+    let write = async {
+        let mut w = stdin.lock().await;
+        w.write_all(line.as_bytes()).await?;
+        w.flush().await
+    };
+    tokio::time::timeout(WRITE_TIMEOUT, write)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "la escritura a Codex no terminó a tiempo",
+            ))
+        })
+}
+
+/// Time left until `deadline`, at most `REQUEST_TIMEOUT`.
+fn remaining(deadline: tokio::time::Instant) -> Duration {
+    deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(REQUEST_TIMEOUT)
 }
 
 impl Client {
@@ -905,6 +937,7 @@ impl Client {
         };
         if write_line(&self.stdin, &msg).await.is_err() {
             lock(&self.pending).remove(&id);
+            self.write_failed();
             return Err(ProviderError::Protocol("Codex dejó de responder".into()));
         }
         match tokio::time::timeout(timeout, rx).await {
@@ -925,7 +958,20 @@ impl Client {
     async fn notify(&self, method: &str) -> ProviderResult<()> {
         write_line(&self.stdin, &json!({ "method": method }))
             .await
-            .map_err(|_| ProviderError::Protocol("Codex dejó de responder".into()))
+            .map_err(|_| {
+                self.write_failed();
+                ProviderError::Protocol("Codex dejó de responder".into())
+            })
+    }
+
+    /// A write failed or timed out: the stream is unusable. The process is
+    /// marked dead and, if it is the running one, stopped in a detached task
+    /// (a process still starting is stopped by its own start code).
+    fn write_failed(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(life) = self.life.upgrade() {
+            life.stop_current_if(|c| std::ptr::eq(&raw const **c, std::ptr::from_ref(self)));
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -970,7 +1016,10 @@ async fn reader_task(
                         json!({ "id": id, "error": { "code": code, "message": message } })
                     }
                 };
-                let _ = write_line(&stdin, &reply).await;
+                if write_line(&stdin, &reply).await.is_err() {
+                    // The app server waits for this reply: it is stuck.
+                    alive.store(false, Ordering::SeqCst);
+                }
                 if denial.forbidden
                     && let Some(sub) = lock(&subscriber).as_ref()
                 {
@@ -1104,6 +1153,8 @@ impl Inner {
 
     /// Runs inside the detached start task.
     async fn start_client(self: &Arc<Self>) -> Result<Arc<Client>, StartError> {
+        // One budget for everything below, both attempts included.
+        let deadline = tokio::time::Instant::now() + START_BUDGET;
         let exe = self
             .exe()
             .ok_or_else(|| ProviderError::NotInstalled(INSTALL_HINT.into()))?;
@@ -1111,12 +1162,12 @@ impl Inner {
         // first launch that finds enabled ones is repeated once with them off.
         for attempt in 0..2 {
             let known = lock(&self.known_mcp).clone();
-            let client = self.launch(&exe, &known).await?;
-            match self.startup_check(&client).await {
+            let client = self.launch(&exe, &known, deadline).await?;
+            match self.startup_check(&client, deadline).await {
                 Ok(enabled) if enabled.is_empty() => return Ok(client),
                 Ok(enabled) if attempt == 0 => {
                     // The first process is not confirmed dead: never start a second.
-                    if !client.stop().await {
+                    if !self.kill_client(&client).await {
                         return Err(self.unconfirmed_start());
                     }
                     let mut known = lock(&self.known_mcp);
@@ -1136,7 +1187,7 @@ impl Inner {
                     return Ok(client);
                 }
                 Err(e) => {
-                    if !client.stop().await {
+                    if !self.kill_client(&client).await {
                         return Err(self.unconfirmed_start());
                     }
                     return Err(e.into());
@@ -1146,13 +1197,27 @@ impl Inner {
         Err(ProviderError::Protocol("Codex no arrancó".into()).into())
     }
 
+    /// Kills a client of a start that is being abandoned; true when its death
+    /// is confirmed (and the lifecycle is told so).
+    async fn kill_client(&self, client: &Client) -> bool {
+        let confirmed = client.stop().await;
+        if confirmed {
+            self.life.note_reaped();
+        }
+        confirmed
+    }
+
     /// Spawns the app server with every tool-bearing feature switched off and
     /// completes the `initialize` handshake.
     async fn launch(
         self: &Arc<Self>,
         exe: &std::path::Path,
         disabled_mcp: &[String],
+        deadline: tokio::time::Instant,
     ) -> Result<Arc<Client>, StartError> {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(ProviderError::Protocol("Codex no arrancó a tiempo".into()).into());
+        }
         let mut cmd = Command::new(exe);
         cmd.args(&self.arg_prefix)
             .args(app_server_args(disabled_mcp)?)
@@ -1162,10 +1227,12 @@ impl Inner {
             .env_remove("CODEX_API_KEY");
         let mut child = procs::spawn_managed(cmd)
             .map_err(|e| ProviderError::Protocol(format!("no se pudo iniciar Codex: {e}")))?;
+        self.life.note_spawned();
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             if child.kill().await.is_err() {
                 return Err(self.unconfirmed_start());
             }
+            self.life.note_reaped();
             return Err(ProviderError::Protocol("Codex sin stdio".into()).into());
         };
         if let Some(mut stderr) = child.take_stderr() {
@@ -1209,12 +1276,20 @@ impl Inner {
             "capabilities": null,
         });
         let started = async {
-            client.request("initialize", init).await?;
-            client.notify("initialized").await
+            client
+                .request_within("initialize", init, remaining(deadline))
+                .await?;
+            tokio::time::timeout(remaining(deadline), client.notify("initialized"))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ProviderError::Protocol(
+                        "Codex no respondió a initialized".into(),
+                    ))
+                })
         }
         .await;
         if let Err(e) = started {
-            if !client.stop().await {
+            if !self.kill_client(&client).await {
                 return Err(self.unconfirmed_start());
             }
             return Err(e.into());
@@ -1224,11 +1299,16 @@ impl Inner {
 
     /// Reads the effective config and returns the MCP servers still enabled.
     /// Does not start any server (`config/read` is local).
-    async fn startup_check(&self, client: &Client) -> ProviderResult<Vec<String>> {
+    async fn startup_check(
+        &self,
+        client: &Client,
+        deadline: tokio::time::Instant,
+    ) -> ProviderResult<Vec<String>> {
         let cfg = client
-            .request(
+            .request_within(
                 "config/read",
                 json!({ "cwd": self.workdir.to_string_lossy(), "includeLayers": false }),
+                remaining(deadline),
             )
             .await?;
         let config = cfg
@@ -1616,6 +1696,25 @@ async fn verify_barrier(
     }
 }
 
+/// The app server is still the one the life cycle runs (not stopping, not
+/// replaced). Otherwise nothing is sent, and never to another server.
+fn ensure_current(client: &Arc<Client>) -> ProviderResult<()> {
+    let Some(life) = client.life.upgrade() else {
+        return Err(ProviderError::Blocked(
+            "el servidor de Codex ya no está activo; no se envía el turno.".into(),
+        ));
+    };
+    if life.is_current(client) {
+        Ok(())
+    } else if life.is_failed() {
+        Err(life.unconfirmed())
+    } else {
+        Err(ProviderError::Blocked(
+            "el servidor de Codex se está deteniendo; no se envía el turno.".into(),
+        ))
+    }
+}
+
 fn turn_id_of(started: &Value) -> Option<String> {
     started
         .get("turn")
@@ -1700,7 +1799,14 @@ async fn run_turn(
         }
     }
 
-    let start = client.request("turn/start", build_turn_start(&thread_id, request));
+    // Lazy on purpose: the check runs at the first poll, right before the
+    // request is written, with no await in between.
+    let start = async {
+        ensure_current(client)?;
+        client
+            .request("turn/start", build_turn_start(&thread_id, request))
+            .await
+    };
     tokio::pin!(start);
     let started = tokio::select! {
         r = &mut start => r?,
@@ -2297,7 +2403,7 @@ rl.on('line', (line) => {
   const ok = (result) => send({ id: msg.id, result });
   note(msg.method, msg.params || null);
   switch (msg.method) {
-    case 'initialize': return ok({ userAgent: 'fake' });
+    case 'initialize': if (mode === 'noinit') return; return ok({ userAgent: 'fake' });
     case 'account/read': return ok({ account: { type: 'chatgpt', email: 'x@y.z', planType: 'plus' } });
     case 'account/rateLimits/read': return ok({ rateLimits: { primary: { usedPercent: 10, windowDurationMins: 300 }, credits: { hasCredits: false, unlimited: false, balance: '0' } } });
     case 'config/read': return ok({ config: { web_search: 'disabled', features: {}, mcp_servers: mode === 'mcp' ? { foo: {} } : {} } });
@@ -2390,6 +2496,71 @@ rl.on('line', (line) => {
                 .current()
                 .is_some_and(|c| c.is_alive())
         }
+    }
+
+    // ---- start deadline, stdin writes and the pre-turn check
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_finishes_times_out() {
+        // A pipe of 4 bytes that nobody reads: the write blocks for good.
+        let (writer, _reader) = tokio::io::duplex(4);
+        let stdin = Mutex::new(writer);
+        let begun = tokio::time::Instant::now();
+        let r = write_line(&stdin, &json!({"method": "x", "params": "y".repeat(64)})).await;
+        assert_eq!(
+            r.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(begun.elapsed() <= WRITE_TIMEOUT + Duration::from_millis(50));
+        // The lock is part of the deadline too: a second writer does not hang.
+        let held = stdin.lock().await;
+        let r = write_line(&stdin, &json!({"method": "z"})).await;
+        assert!(r.is_err());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_handshake_hangs_is_killed_and_the_state_is_idle() {
+        let Some(f) = fake("noinit") else { return };
+        let begun = std::time::Instant::now();
+        let r = f.adapter.models().await;
+        assert!(matches!(r, Err(ProviderError::Protocol(_))), "{r:?}");
+        assert!(begun.elapsed() < Duration::from_secs(15));
+        // Killed and confirmed: not left blocked, and no process is registered.
+        assert!(f.adapter.inner.life.is_idle());
+        assert!(!f.process_alive().await);
+        // The adapter still shuts down at once.
+        f.adapter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_turn_is_not_sent_to_a_server_that_is_no_longer_current() {
+        let Some(f) = fake("normal") else { return };
+        let Ok(client) = f.adapter.inner.client().await else {
+            return;
+        };
+        assert!(ensure_current(&client).is_ok());
+        f.adapter.inner.life.request_stop();
+        assert!(
+            matches!(ensure_current(&client), Err(ProviderError::Blocked(_))),
+            "se está deteniendo"
+        );
+        f.adapter.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_is_reported_as_unconfirmed_before_the_turn() {
+        let Some(f) = fake("normal") else { return };
+        *lock(&f.adapter.inner.stop_sim) = Some((Duration::ZERO, true));
+        let Ok(client) = f.adapter.inner.client().await else {
+            return;
+        };
+        f.adapter.shutdown().await;
+        assert!(f.adapter.inner.life.is_failed());
+        assert!(matches!(
+            ensure_current(&client),
+            Err(ProviderError::StopUnconfirmed(_))
+        ));
     }
 
     #[tokio::test]

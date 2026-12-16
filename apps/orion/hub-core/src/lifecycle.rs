@@ -19,7 +19,7 @@
 //! `StopFailed` is terminal: a process may still be alive, so nothing new is
 //! started (the Job Object kills whatever is left when ORION exits).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -34,6 +34,9 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// Longest a detached stop task may run (the child's own kill has deadlines
 /// well under this one).
 pub const STOP_TASK_DEADLINE: Duration = Duration::from_secs(20);
+/// Longest a detached start task may run. The adapters keep their own, shorter
+/// budget (and clean up their child); this one is only the backstop.
+pub const START_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Something that owns a process (tree) and can stop it.
 pub trait Stoppable: Send + Sync + 'static {
@@ -76,14 +79,28 @@ pub struct Lifecycle<T: Stoppable> {
     tx: watch::Sender<u64>,
     shutdown_ms: AtomicU64,
     stop_ms: AtomicU64,
+    start_ms: AtomicU64,
+    /// A start spawned a process that is not yet confirmed dead (set and
+    /// cleared by the adapter's start code through `note_spawned`/`note_reaped`).
+    spawned: AtomicBool,
 }
 
 /// Dropped without `disarm` (panic, runtime shutdown): fail closed.
 struct Poison<T: Stoppable>(Option<Arc<Lifecycle<T>>>);
 
 impl<T: Stoppable> Poison<T> {
+    /// Armed guard. Build it BEFORE taking the state lock (it locks when it
+    /// fires) and before registering `Starting`/`Stopping`.
+    fn new(lc: &Arc<Lifecycle<T>>) -> Self {
+        Self(Some(lc.clone()))
+    }
+
     fn disarm(&mut self) {
         self.0 = None;
+    }
+
+    fn disarm_owned(mut self) {
+        self.disarm();
     }
 }
 
@@ -109,6 +126,8 @@ impl<T: Stoppable> Lifecycle<T> {
             tx: watch::channel(0).0,
             shutdown_ms: AtomicU64::new(millis(SHUTDOWN_DEADLINE)),
             stop_ms: AtomicU64::new(millis(STOP_TASK_DEADLINE)),
+            start_ms: AtomicU64::new(millis(START_DEADLINE)),
+            spawned: AtomicBool::new(false),
         })
     }
 
@@ -116,6 +135,21 @@ impl<T: Stoppable> Lifecycle<T> {
     pub fn set_deadlines(&self, shutdown: Duration, stop_task: Duration) {
         self.shutdown_ms.store(millis(shutdown), Ordering::SeqCst);
         self.stop_ms.store(millis(stop_task), Ordering::SeqCst);
+    }
+
+    /// Changes the deadline of a start (tests).
+    pub fn set_start_deadline(&self, start: Duration) {
+        self.start_ms.store(millis(start), Ordering::SeqCst);
+    }
+
+    /// The start code spawned a process (call right after the spawn).
+    pub fn note_spawned(&self) {
+        self.spawned.store(true, Ordering::SeqCst);
+    }
+
+    /// The start code confirmed that process dead.
+    pub fn note_reaped(&self) {
+        self.spawned.store(false, Ordering::SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
@@ -143,7 +177,21 @@ impl<T: Stoppable> Lifecycle<T> {
         ProviderError::StopUnconfirmed(format!("no se pudo confirmar que {} se detuvo", self.what))
     }
 
+    /// True while `server` is the one the life cycle considers running. A stop
+    /// that began after a health check makes this false: callers re-check it
+    /// right before anything that must not reach a stopping server.
+    pub fn is_current(&self, server: &Arc<T>) -> bool {
+        matches!(&*self.lock(), State::Running(cur) if Arc::ptr_eq(cur, server))
+    }
+
+    /// Nothing runs and nothing is being started or stopped (tests).
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        matches!(*self.lock(), State::Idle)
+    }
+
     /// Registers an already running server (tests).
+    #[cfg(test)]
     pub fn install(&self, server: Arc<T>) {
         *self.lock() = State::Running(server);
         self.bump();
@@ -161,23 +209,37 @@ impl<T: Stoppable> Lifecycle<T> {
         S: Fn() -> BoxFuture<'static, Result<Arc<T>, StartError>>,
         H: Fn(Arc<T>) -> BoxFuture<'static, bool>,
     {
-        enum Step<T> {
+        enum Step<T: Stoppable> {
             Wait,
             Check(Arc<T>),
-            Start,
+            /// Carries the armed guard: a panic or a drop before the start task
+            /// first runs leaves `StopFailed`, never a stuck `Starting`.
+            Start(Poison<T>),
         }
         loop {
             // Subscribed BEFORE reading the state: a change in between is seen.
             let mut rx = self.tx.subscribe();
             let step = {
+                // Declared before the lock: it locks when it fires.
+                let mut guard = Poison::new(self);
                 let mut st = self.lock();
                 match &*st {
-                    State::StopFailed => return Err(self.unconfirmed()),
-                    State::Stopping | State::Starting { .. } => Step::Wait,
-                    State::Running(s) => Step::Check(s.clone()),
+                    State::StopFailed => {
+                        guard.disarm();
+                        return Err(self.unconfirmed());
+                    }
+                    State::Stopping | State::Starting { .. } => {
+                        guard.disarm();
+                        Step::Wait
+                    }
+                    State::Running(s) => {
+                        let s = s.clone();
+                        guard.disarm();
+                        Step::Check(s)
+                    }
                     State::Idle => {
                         *st = State::Starting { stop_after: false };
-                        Step::Start
+                        Step::Start(guard)
                     }
                 }
             };
@@ -187,15 +249,22 @@ impl<T: Stoppable> Lifecycle<T> {
                 }
                 Step::Check(server) => {
                     if healthy(server.clone()).await {
-                        return Ok(server);
+                        // A stop may have begun while the check ran: only a
+                        // server that is STILL the running one is handed out.
+                        // Otherwise look at the state again (Stopping waits,
+                        // StopFailed fails, another server is checked).
+                        if self.is_current(&server) {
+                            return Ok(server);
+                        }
+                        continue;
                     }
                     // Replace it: stop in a detached task, then look again.
                     self.stop_if_current(&server);
                 }
-                Step::Start => {
+                Step::Start(poison) => {
                     let fut = start();
                     let me = self.clone();
-                    let task = tokio::spawn(async move { me.run_start(fut).await });
+                    let task = tokio::spawn(async move { me.run_start(fut, poison).await });
                     return task.await.unwrap_or_else(|_| {
                         Err(ProviderError::Protocol(
                             "el arranque falló internamente".into(),
@@ -206,58 +275,73 @@ impl<T: Stoppable> Lifecycle<T> {
         }
     }
 
-    /// Body of the detached start task.
+    /// Body of the detached start task. `poison` is armed by the caller.
     async fn run_start(
         self: Arc<Self>,
         fut: BoxFuture<'static, Result<Arc<T>, StartError>>,
+        mut poison: Poison<T>,
     ) -> ProviderResult<Arc<T>> {
-        let mut poison = Poison(Some(self.clone()));
-        let result = fut.await;
-        let out = {
+        self.spawned.store(false, Ordering::SeqCst);
+        let limit = Duration::from_millis(self.start_ms.load(Ordering::SeqCst));
+        let result = match tokio::time::timeout(limit, fut).await {
+            Ok(r) => r,
+            // Backstop: the future (and the child it owned) is dropped. A
+            // process that was spawned and not confirmed dead blocks the state.
+            Err(_) => Err(StartError {
+                error: ProviderError::Protocol(format!("{} no arrancó a tiempo", self.what)),
+                unconfirmed: self.spawned.load(Ordering::SeqCst),
+            }),
+        };
+        // Declared before the lock, see `Poison::new`.
+        let stop_guard = Poison::new(&self);
+        let (out, to_stop) = {
             let mut st = self.lock();
             match result {
                 Ok(server) => match &*st {
                     State::Starting { stop_after: false } => {
                         *st = State::Running(server.clone());
-                        Ok(server)
+                        (Ok(server), None)
                     }
                     State::Starting { stop_after: true } => {
                         *st = State::Stopping;
-                        self.spawn_stop(server);
-                        Err(ProviderError::Cancelled)
+                        (Err(ProviderError::Cancelled), Some(server))
                     }
                     _ => {
                         // The state was already given up on (`StopFailed`):
                         // kill the newcomer anyway; the state stays as it is.
-                        self.spawn_stop(server);
-                        Err(self.unconfirmed())
+                        (Err(self.unconfirmed()), Some(server))
                     }
                 },
                 Err(e) => {
                     if e.unconfirmed {
                         *st = State::StopFailed;
-                        Err(self.unconfirmed())
+                        (Err(self.unconfirmed()), None)
                     } else {
                         if matches!(*st, State::Starting { .. }) {
                             *st = State::Idle;
                         }
-                        Err(e.error)
+                        (Err(e.error), None)
                     }
                 }
             }
         };
+        match to_stop {
+            Some(server) => self.spawn_stop(server, stop_guard),
+            None => stop_guard.disarm_owned(),
+        }
         self.bump();
         poison.disarm();
         out
     }
 
     /// Spawns the detached stop of `server`. The caller has already moved the
-    /// state to `Stopping`. The task records the result, only if the state is
-    /// still `Stopping` (`StopFailed` is never undone), and then signals.
-    fn spawn_stop(self: &Arc<Self>, server: Arc<T>) {
+    /// state to `Stopping` (and holds no lock). `guard` was armed before that.
+    /// The task records the result, only if the state is still `Stopping`
+    /// (`StopFailed` is never undone), and then signals.
+    fn spawn_stop(self: &Arc<Self>, server: Arc<T>, guard: Poison<T>) {
         let me = self.clone();
         tokio::spawn(async move {
-            let mut poison = Poison(Some(me.clone()));
+            let mut poison = guard;
             let limit = Duration::from_millis(me.stop_ms.load(Ordering::SeqCst));
             let confirmed = tokio::time::timeout(limit, server.stop())
                 .await
@@ -278,12 +362,26 @@ impl<T: Stoppable> Lifecycle<T> {
     }
 
     fn stop_if_current(self: &Arc<Self>, server: &Arc<T>) {
-        {
+        self.stop_current_if(|cur| Arc::ptr_eq(cur, server));
+    }
+
+    /// Moves the running server to `Stopping` (detached stop) when `pred` holds.
+    pub fn stop_current_if(self: &Arc<Self>, pred: impl Fn(&Arc<T>) -> bool) {
+        let guard = Poison::new(self);
+        let to_stop = {
             let mut st = self.lock();
-            if matches!(&*st, State::Running(cur) if Arc::ptr_eq(cur, server)) {
-                *st = State::Stopping;
-                self.spawn_stop(server.clone());
+            match &*st {
+                State::Running(cur) if pred(cur) => {
+                    let server = cur.clone();
+                    *st = State::Stopping;
+                    Some(server)
+                }
+                _ => None,
             }
+        };
+        match to_stop {
+            Some(server) => self.spawn_stop(server, guard),
+            None => guard.disarm_owned(),
         }
         self.bump();
     }
@@ -291,17 +389,25 @@ impl<T: Stoppable> Lifecycle<T> {
     /// Asks for a stop without waiting: a running server goes to `Stopping`; a
     /// starting one is stopped as soon as it exists.
     pub fn request_stop(self: &Arc<Self>) {
-        {
+        let guard = Poison::new(self);
+        let to_stop = {
             let mut st = self.lock();
             match &mut *st {
                 State::Running(s) => {
                     let server = s.clone();
                     *st = State::Stopping;
-                    self.spawn_stop(server);
+                    Some(server)
                 }
-                State::Starting { stop_after } => *stop_after = true,
-                State::Idle | State::Stopping | State::StopFailed => {}
+                State::Starting { stop_after } => {
+                    *stop_after = true;
+                    None
+                }
+                State::Idle | State::Stopping | State::StopFailed => None,
             }
+        };
+        match to_stop {
+            Some(server) => self.spawn_stop(server, guard),
+            None => guard.disarm_owned(),
         }
         self.bump();
     }
@@ -510,5 +616,151 @@ mod tests {
         gate.notify_one();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(lc.current().is_some());
+    }
+
+    /// A health check that is slow while a stop begins: the server it vouched
+    /// for is never handed out.
+    async fn slow_health_then_stop(confirmed: bool) -> (ProviderResult<Arc<Fake>>, usize) {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        let fake = Arc::new(Fake::default());
+        fake.confirmed.store(confirmed, Ordering::SeqCst);
+        fake.release.notify_one(); // its stop finishes at once
+        lc.install(fake.clone());
+        let gate = Arc::new(Notify::new());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (g, n) = (gate.clone(), starts.clone());
+        let acquirer = {
+            let lc = lc.clone();
+            tokio::spawn(async move {
+                lc.acquire(
+                    move || {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        not_installed()
+                    },
+                    move |_| {
+                        let g = g.clone();
+                        Box::pin(async move {
+                            g.notified().await;
+                            true
+                        })
+                    },
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await; // inside the health check
+        lc.request_stop();
+        tokio::time::sleep(Duration::from_millis(10)).await; // the stop is over
+        gate.notify_one(); // the health check answers "healthy"
+        let r = within(acquirer).await.unwrap_or_else(|_| panic!("tarea"));
+        (r, starts.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_health_check_is_never_handed_out() {
+        // Stop confirmed: the stopped server is not returned; a new start runs.
+        let (r, starts) = slow_health_then_stop(true).await;
+        assert!(
+            matches!(r, Err(ProviderError::NotInstalled(_))),
+            "{:?}",
+            r.err()
+        );
+        assert_eq!(starts, 1);
+        // Stop not confirmed: nothing is returned and nothing is started.
+        let (r, starts) = slow_health_then_stop(false).await;
+        assert!(
+            matches!(r, Err(ProviderError::StopUnconfirmed(_))),
+            "{:?}",
+            r.err()
+        );
+        assert_eq!(starts, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_current_follows_the_state() {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        let fake = Arc::new(Fake::default());
+        lc.install(fake.clone());
+        assert!(lc.is_current(&fake));
+        assert!(!lc.is_current(&Arc::new(Fake::default())));
+        lc.request_stop();
+        assert!(!lc.is_current(&fake));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_panics_synchronously_fails_closed() {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        let start = || -> BoxFuture<'static, Result<Arc<Fake>, StartError>> {
+            panic!("fallo al construir el arranque")
+        };
+        let handle = {
+            let lc = lc.clone();
+            tokio::spawn(async move { lc.acquire(start, unhealthy).await.err() })
+        };
+        assert!(
+            within(handle).await.is_err(),
+            "la tarea debía entrar en pánico"
+        );
+        assert!(lc.is_failed());
+        let r = within(lc.acquire(not_installed, unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))));
+    }
+
+    fn hanging_start(
+        lc: &Arc<Lifecycle<Fake>>,
+        spawned: bool,
+    ) -> impl Fn() -> BoxFuture<'static, Result<Arc<Fake>, StartError>> + use<> {
+        let lc = lc.clone();
+        move || {
+            let lc = lc.clone();
+            Box::pin(async move {
+                if spawned {
+                    lc.note_spawned();
+                }
+                std::future::pending::<Result<Arc<Fake>, StartError>>().await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_start_hits_its_deadline() {
+        // A process was spawned and never confirmed dead: StopFailed.
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        lc.set_start_deadline(Duration::from_secs(1));
+        let r = within(lc.acquire(hanging_start(&lc, true), unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))));
+        assert!(lc.is_failed());
+        // Nothing was spawned: back to Idle, a later start is possible.
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        lc.set_start_deadline(Duration::from_secs(1));
+        let r = within(lc.acquire(hanging_start(&lc, false), unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::Protocol(_))));
+        assert!(!lc.is_failed());
+        let r = within(lc.acquire(not_installed, unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::NotInstalled(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_returns_in_time_while_a_start_hangs() {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        lc.set_deadlines(Duration::from_secs(5), Duration::from_secs(5));
+        lc.set_start_deadline(Duration::from_secs(60));
+        let start = hanging_start(&lc, true);
+        let acquirer = {
+            let lc = lc.clone();
+            tokio::spawn(async move { lc.acquire(start, unhealthy).await.err() })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let begun = tokio::time::Instant::now();
+        within(lc.shutdown()).await;
+        assert!(begun.elapsed() <= Duration::from_secs(6));
+        assert!(lc.is_failed(), "arranque colgado: no se da por parado");
+        // The hung start still ends on its own deadline and records nothing new.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(matches!(
+            within(acquirer).await,
+            Ok(Some(ProviderError::StopUnconfirmed(_)))
+        ));
+        assert!(lc.is_failed());
     }
 }
