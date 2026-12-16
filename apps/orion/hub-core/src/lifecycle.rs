@@ -216,15 +216,14 @@ impl<T: Stoppable> Lifecycle<T> {
             /// first runs leaves `StopFailed`, never a stuck `Starting`.
             Start(Poison<T>),
         }
-        // Only a call that finds `Idle` on its very first look, or that began
-        // the replacement itself (`own_stop`), may start a server. A call that
+        // Only a call that finds `Idle` on its very first look may start a
+        // server (there is no automatic replacement). A call that
         // had to wait (or checked an instance that was then stopped by someone
         // else) fails instead: the instance it relied on is gone and nobody
         // asked it to start another one.
         let mut first = true;
-        let mut own_stop = false;
         loop {
-            let may_start = first || own_stop;
+            let may_start = first;
             first = false;
             // Subscribed BEFORE reading the state: a change in between is seen.
             let mut rx = self.tx.subscribe();
@@ -272,13 +271,17 @@ impl<T: Stoppable> Lifecycle<T> {
                         if self.is_current(&server) {
                             return Ok(server);
                         }
-                        own_stop = false;
                         continue;
                     }
-                    // Replace it: stop in a detached task, then look again.
-                    // Only if THIS call moved it to `Stopping` is the
-                    // replacement its own.
-                    own_stop = self.stop_if_current(&server);
+                    // BLOQUEO (auditoría final 9e3b69f, hallazgo A): no hay
+                    // sustitución automática. Un servidor que no responde bien
+                    // se detiene (tarea desacoplada) y esta llamada termina;
+                    // solo una llamada NUEVA que encuentre `Idle` arranca otro.
+                    let _ = self.stop_if_current(&server);
+                    return Err(ProviderError::Blocked(format!(
+                        "el servidor de {} no respondía bien y se ha detenido; vuelve a intentarlo",
+                        self.what
+                    )));
                 }
                 Step::Start(poison) => {
                     let fut = start();
@@ -534,14 +537,11 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             not_installed()
         };
-        // The caller is cancelled while the (slow) stop runs.
-        within(async {
-            tokio::select! {
-                r = lc.acquire(&start, unhealthy) => panic!("no debía terminar: {:?}", r.err()),
-                () = fake.stop_started.notified() => {}
-            }
-        })
-        .await;
+        // No automatic replacement: the call ends at once with `Blocked`
+        // while the detached stop is still running.
+        let r = within(lc.acquire(&start, unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::Blocked(_))), "{:?}", r.err());
+        within(fake.stop_started.notified()).await;
         fake.release.notify_one(); // fails: `confirmed` is false
         within(lc.shutdown()).await; // waits for the detached stop to finish
         assert!(lc.is_failed());
@@ -576,6 +576,43 @@ mod tests {
         assert!(matches!(r, Ok(Some(ProviderError::Blocked(_)))), "{r:?}");
         assert_eq!(starts.load(Ordering::SeqCst), 0, "no arrancó nada");
         assert!(lc.is_idle());
+    }
+
+    /// A failed health check stops the server and ends that call with
+    /// `Blocked`; it never starts a replacement. Only a NEW call that finds
+    /// `Idle` starts one.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_health_never_starts_a_replacement() {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        let fake = Arc::new(Fake::default());
+        fake.confirmed.store(true, Ordering::SeqCst);
+        fake.release.notify_one(); // its stop finishes at once
+        lc.install(fake.clone());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let start = move || -> BoxFuture<'static, Result<Arc<Fake>, StartError>> {
+            counter.fetch_add(1, Ordering::SeqCst);
+            not_installed()
+        };
+        let r = within(lc.acquire(&start, unhealthy)).await;
+        assert!(matches!(r, Err(ProviderError::Blocked(_))), "{:?}", r.err());
+        // The stop is confirmed: the state returns to Idle, nothing started.
+        within(async {
+            while !lc.is_idle() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "no arrancó nada");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        // A new call finds Idle on its first look and starts.
+        let r = within(lc.acquire(&start, unhealthy)).await;
+        assert!(
+            matches!(r, Err(ProviderError::NotInstalled(_))),
+            "{:?}",
+            r.err()
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -614,7 +651,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         fake.release.notify_one();
         let sent = within(sender).await;
-        assert!(matches!(sent, Ok(Some(ProviderError::NotInstalled(_)))));
+        assert!(
+            matches!(sent, Ok(Some(ProviderError::Blocked(_)))),
+            "{sent:?}"
+        );
         assert!(within(closer).await.is_ok());
         assert!(!lc.is_failed());
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);

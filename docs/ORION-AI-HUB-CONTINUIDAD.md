@@ -50,7 +50,7 @@ CPU en reposo 0,3–1 % de un núcleo, ~355 MB (WebView2), cierre ~60 ms sin pro
 
 | Proveedor | Envío | Motivo |
 |---|---|---|
-| OpenCode | Habilitado | Solo modelos con todos los precios a 0 (14 verificados), herramientas denegadas. Sin probar con mensaje real. |
+| OpenCode | Habilitado con bloqueos | Solo modelos con todos los precios a 0 Y límite de salida declarado, autorizados por el propietario; herramientas denegadas; sin sustitución automática de servidor. Sin probar con mensaje real. |
 | Codex | Bloqueado | `unified_exec` sigue activa en codex-cli 0.177.3 y no se puede desactivar por vías oficiales. |
 | GPT | Bloqueado salvo declaración | El uso puede consumir plan o créditos; requiere que el propietario declare "sin créditos comprados". No probado con cuenta real. |
 | Gemini | Bloqueado | `agy` no instalado; no verificable. |
@@ -62,15 +62,25 @@ CPU en reposo 0,3–1 % de un núcleo, ~355 MB (WebView2), cierre ~60 ms sin pro
   cancelada que libera el mutex sin registrar la parada, (C) espera del hijo sin plazo,
   (D) prueba manual del navegador contra el job equivocado. Corregido en `51e3f1a`
   (`hub-core/src/lifecycle.rs`).
-- Revisión de `51e3f1a`: PENDIENTE (Codex sin cuota hasta las 15:37 del 16/12).
+- Revisión de `51e3f1a`: A–D resueltos; 3 IMPORTANTES nuevos → corregidos en `07abd7c`.
+- Verificación de `07abd7c`: 2 IMPORTANTES → corregidos en `9e3b69f` (rama subida a GitHub).
+- **Auditoría final única de `9e3b69f`** (por orden del propietario, sin más rondas): sin
+  hallazgos CRÍTICOS; dictamen NO para la prueba completa. Abiertos y tratados así:
+
+| Hallazgo | Tratamiento |
+|---|---|
+| A. Un envío que inició la sustitución de un servidor no sano podía arrancar otro tras una parada explícita | **Bloqueada la sustitución automática** (`lifecycle.rs` `acquire`): el envío se detiene con "vuelve a intentarlo" y solo una llamada nueva arranca servidor |
+| B. Modelos sin `limit.output` se normalizaban a 32 768 y podían pasar la reserva | **Bloqueados los modelos sin límite de salida declarado** (`opencode.rs`: clasificados `Unknown`) |
+| Codex: turno que puede seguir tras un error sin interrupción confirmada; aviso tardío del lector | Sin cambio: **el envío de Codex ya está bloqueado** (`unified_exec`) |
+| OpenCode: posible sesión vacía si se pierde la respuesta de `POST /session` | Documentado (MENOR): no se envía ningún mensaje; la sesión, si existe, queda vacía en el OpenCode local |
+
+Estos bloqueos NO se han re-auditado con Codex (decisión del propietario de conservar cuota).
 
 ## Pasos restantes
 
-1. Relanzar la auditoría de Codex sobre `51e3f1a` (solo lectura).
-2. Corregir solo hallazgos de seguridad, estabilidad, privacidad o coste.
-3. Pruebas finales + comprobación de integridad de JAYU OS.
-4. `git push -u origin feature/orion-ai-hub` (sin fusionar, sin release).
-5. Informe final al propietario: ruta del exe, conexión de cuentas, limitaciones, resultado de la auditoría.
+1. Prueba práctica del propietario con un perfil nuevo (ver `apps/orion/README.md`).
+2. Siguiente fase (con autorización): re-auditar los bloqueos, retirar el de sustitución
+   automática si se diseña un permiso de arranque revocable, y revisar Codex/GPT/Gemini.
 
 ## Incidentes registrados
 

@@ -291,6 +291,18 @@ pub fn classify_model(
             ),
         }
     };
+    // BLOQUEO (auditoría final 9e3b69f, hallazgo B): sin un `limit.output`
+    // entero positivo declarado no se puede acotar la respuesta frente a la
+    // reserva, así que el modelo no es enviable aunque su precio sea 0.
+    let (cost, evidence) = if declared_output_limit(model).is_none() && cost != CostClass::Paid {
+        (
+            CostClass::Unknown,
+            "bloqueado: OpenCode no declara el límite de salida de este modelo (limit.output)"
+                .to_owned(),
+        )
+    } else {
+        (cost, evidence)
+    };
     Some(ModelInfo {
         id: format!("{provider_id}/{raw_id}"),
         display_name: format!("{name} (OpenCode · {provider_id})"),
@@ -305,14 +317,18 @@ pub fn classify_model(
 /// closed with a generous figure instead of the small requested cap.
 const UNKNOWN_OUTPUT_LIMIT: u64 = 32_768;
 
-/// `limit.output` of the catalog (OpenCode cannot cap the answer itself).
-fn output_limit(model: &Value) -> u64 {
+/// `limit.output` exactly as the catalog declares it (positive integer only).
+fn declared_output_limit(model: &Value) -> Option<u64> {
     model
         .get("limit")
         .and_then(|l| l.get("output"))
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
-        .unwrap_or(UNKNOWN_OUTPUT_LIMIT)
+}
+
+/// `limit.output` of the catalog (OpenCode cannot cap the answer itself).
+fn output_limit(model: &Value) -> u64 {
+    declared_output_limit(model).unwrap_or(UNKNOWN_OUTPUT_LIMIT)
 }
 
 /// Models from `/config/providers`, usable ones first.
@@ -1278,6 +1294,12 @@ mod tests {
             "cache": {"read": 0, "write": 0}, "tiers": []}})
     }
 
+    /// Same model with a declared `limit.output` (needed to be sendable).
+    fn limited(mut m: Value) -> Value {
+        m["limit"] = json!({"context": 100_000, "output": 4_096});
+        m
+    }
+
     #[test]
     fn excluded_providers() {
         for p in [
@@ -1306,7 +1328,7 @@ mod tests {
 
     #[test]
     fn free_needs_zero_everywhere() {
-        let free = classify_model("opencode", &model("big-pickle", 0.0, 0.0), false);
+        let free = classify_model("opencode", &limited(model("big-pickle", 0.0, 0.0)), false);
         assert_eq!(free.as_ref().map(|m| m.cost), Some(CostClass::Free));
         assert!(
             free.as_ref()
@@ -1471,11 +1493,11 @@ mod tests {
 
     #[test]
     fn openai_is_never_plan_included_without_verification() {
-        let zero = classify_model("openai", &model("gpt", 0.0, 0.0), false);
+        let zero = classify_model("openai", &limited(model("gpt", 0.0, 0.0)), false);
         assert_eq!(zero.map(|m| m.cost), Some(CostClass::Unknown));
         let priced = classify_model("openai", &model("gpt", 2.0, 8.0), false);
         assert_eq!(priced.map(|m| m.cost), Some(CostClass::Paid));
-        let verified = classify_model("openai", &model("gpt", 0.0, 0.0), true);
+        let verified = classify_model("openai", &limited(model("gpt", 0.0, 0.0)), true);
         assert_eq!(
             verified.as_ref().map(|m| m.cost),
             Some(CostClass::PlanIncluded)
@@ -1486,7 +1508,7 @@ mod tests {
     #[test]
     fn catalog_sorts_usable_first_and_marks_default() {
         let cfg = json!({"providers":[
-            {"id":"opencode","models":{"a":model("a",1.0,1.0),"big-pickle":model("big-pickle",0.0,0.0)}},
+            {"id":"opencode","models":{"a":model("a",1.0,1.0),"big-pickle":limited(model("big-pickle",0.0,0.0))}},
             {"id":"nvidia","models":{"z":model("z",0.0,0.0)}}
         ],"default":{"opencode":"big-pickle"}});
         let defaults: HashMap<String, String> =
@@ -1496,6 +1518,47 @@ mod tests {
         assert_eq!(m[0].id, "opencode/big-pickle");
         assert!(m[0].is_default);
         assert_eq!(m[1].cost, CostClass::Paid);
+    }
+
+    #[test]
+    fn a_model_without_a_declared_output_limit_is_blocked() {
+        let cls = |m: &Value| classify_model("opencode", m, false);
+        // Price 0 but no `limit.output`: not sendable.
+        let free = cls(&model("m", 0.0, 0.0));
+        assert_eq!(free.as_ref().map(|m| m.cost), Some(CostClass::Unknown));
+        assert!(free.is_some_and(|m| m.cost_evidence.contains("no declara el límite de salida")));
+        // `limit` present but `output` zero, text, negative or missing.
+        for bad in [
+            json!({"output": 0}),
+            json!({"output": "4096"}),
+            json!({"output": -5}),
+            json!({"output": 1.5}),
+            json!({"context": 100_000}),
+            json!("raro"),
+        ] {
+            let mut m = model("m", 0.0, 0.0);
+            m["limit"] = bad.clone();
+            assert_eq!(cls(&m).map(|m| m.cost), Some(CostClass::Unknown), "{bad}");
+        }
+        // With a positive integer limit it is Free again.
+        assert_eq!(
+            cls(&limited(model("m", 0.0, 0.0))).map(|m| m.cost),
+            Some(CostClass::Free)
+        );
+        // Paid stays Paid with or without the limit.
+        assert_eq!(
+            cls(&model("m", 2.0, 6.0)).map(|m| m.cost),
+            Some(CostClass::Paid)
+        );
+        assert_eq!(
+            cls(&limited(model("m", 2.0, 6.0))).map(|m| m.cost),
+            Some(CostClass::Paid)
+        );
+        // OpenAI verified by the plan is also blocked without the limit.
+        assert_eq!(
+            classify_model("openai", &model("gpt", 0.0, 0.0), true).map(|m| m.cost),
+            Some(CostClass::Unknown)
+        );
     }
 
     #[test]
@@ -1822,13 +1885,30 @@ mod tests {
         });
         let (tx, _rx) = mpsc::channel(16);
         let r = within(adapter.send(test_request(), tx, cancel)).await;
-        assert!(matches!(r, Err(ProviderError::Cancelled)), "{r:?}");
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        // `StopUnconfirmed`, not `NotInstalled`: no new start was attempted.
-        assert!(matches!(
-            within(adapter.models()).await,
-            Err(ProviderError::StopUnconfirmed(_))
-        ));
+        // No automatic replacement: the failed health ends the call at once
+        // (`Blocked`, or `Cancelled` if the cancel won the race).
+        assert!(
+            matches!(r, Err(ProviderError::Blocked(_) | ProviderError::Cancelled)),
+            "{r:?}"
+        );
+        // If the cancel hit during the health check no stop began yet: the
+        // next calls start it (`Blocked`) and then see `StopUnconfirmed`. Never
+        // `NotInstalled`: no new start is attempted.
+        let mut last = None;
+        for _ in 0..10 {
+            let r = within(adapter.models()).await;
+            let done = matches!(r, Err(ProviderError::StopUnconfirmed(_)));
+            let blocked = matches!(r, Err(ProviderError::Blocked(_)));
+            last = Some(format!("{:?}", r.err()));
+            if done {
+                break;
+            }
+            assert!(blocked, "{last:?}");
+        }
+        assert!(
+            last.is_some_and(|l| l.contains("StopUnconfirmed")),
+            "nunca se vio StopUnconfirmed"
+        );
         assert!(adapter.inner.life.is_failed());
     }
 
@@ -1978,7 +2058,7 @@ mod tests {
     }
 
     fn catalog_with(cost_in: f64, cost_out: f64) -> String {
-        json!({"providers":[{"id":"opencode","models":{"big-pickle": model("big-pickle", cost_in, cost_out)}}],
+        json!({"providers":[{"id":"opencode","models":{"big-pickle": limited(model("big-pickle", cost_in, cost_out))}}],
             "default":{}})
         .to_string()
     }
