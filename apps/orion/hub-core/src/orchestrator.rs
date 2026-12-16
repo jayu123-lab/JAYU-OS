@@ -742,6 +742,8 @@ impl Orchestrator {
                 content: job.content.clone(),
             }],
             max_output_tokens: Some(self.limits.max_output_tokens),
+            // Filled in by `run`, with the same figure `admit` reserved.
+            reserved_output_tokens: None,
         };
         let fingerprint = format!(
             "{}|{}|{}|{}",
@@ -772,6 +774,12 @@ impl Orchestrator {
                 .iter()
                 .map(|m| m.content.chars().count())
                 .sum::<usize>()
+    }
+
+    /// Output tokens reserved for a call to `info`'s model: the cap, or the
+    /// model's output limit when that is larger (see `admit`).
+    fn reserved_output(&self, info: &ModelInfo) -> u64 {
+        u64::from(self.limits.max_output_tokens).max(info.output_limit.unwrap_or(0))
     }
 
     /// The final gate. No `await`: whatever it checks is still true when the
@@ -805,8 +813,7 @@ impl Orchestrator {
         let day = today_utc();
         // An adapter that cannot enforce the cap (OpenCode) may answer with up
         // to the model's output limit: reserve that, never less than the cap.
-        let output =
-            u64::from(self.limits.max_output_tokens).max(prepared.info.output_limit.unwrap_or(0));
+        let output = self.reserved_output(&prepared.info);
         let wanted = output.saturating_add(estimate_tokens(Self::input_chars(&prepared.request)));
         let reserved = to_i64(wanted);
         if !self.mem(|m| m.reserve_tokens(provider, &day, reserved))? {
@@ -901,9 +908,13 @@ impl Orchestrator {
             provider,
             adapter,
             request,
+            info,
             ..
         } = prepared;
         let (id, provider) = (*request_id, *provider);
+        // The adapter learns what was reserved, to check its own catalog.
+        let mut sent = request.clone();
+        sent.reserved_output_tokens = Some(self.reserved_output(info));
         let model = request.model.clone();
         let input_chars = Self::input_chars(request);
         let streamed_chars = Arc::new(AtomicUsize::new(0));
@@ -927,8 +938,7 @@ impl Orchestrator {
             }
             usage
         };
-        let work =
-            async { tokio::join!(adapter.send(request.clone(), tx, cancel.clone()), forward) };
+        let work = async { tokio::join!(adapter.send(sent.clone(), tx, cancel.clone()), forward) };
         let work = AssertUnwindSafe(work).catch_unwind();
         tokio::pin!(work);
         let finished = tokio::select! {

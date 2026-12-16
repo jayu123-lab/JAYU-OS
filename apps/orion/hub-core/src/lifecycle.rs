@@ -216,7 +216,16 @@ impl<T: Stoppable> Lifecycle<T> {
             /// first runs leaves `StopFailed`, never a stuck `Starting`.
             Start(Poison<T>),
         }
+        // Only a call that finds `Idle` on its very first look, or that began
+        // the replacement itself (`own_stop`), may start a server. A call that
+        // had to wait (or checked an instance that was then stopped by someone
+        // else) fails instead: the instance it relied on is gone and nobody
+        // asked it to start another one.
+        let mut first = true;
+        let mut own_stop = false;
         loop {
+            let may_start = first || own_stop;
+            first = false;
             // Subscribed BEFORE reading the state: a change in between is seen.
             let mut rx = self.tx.subscribe();
             let step = {
@@ -238,6 +247,13 @@ impl<T: Stoppable> Lifecycle<T> {
                         Step::Check(s)
                     }
                     State::Idle => {
+                        if !may_start {
+                            guard.disarm();
+                            return Err(ProviderError::Blocked(format!(
+                                "el servidor de {} se detuvo; vuelve a intentarlo",
+                                self.what
+                            )));
+                        }
                         *st = State::Starting { stop_after: false };
                         Step::Start(guard)
                     }
@@ -256,10 +272,13 @@ impl<T: Stoppable> Lifecycle<T> {
                         if self.is_current(&server) {
                             return Ok(server);
                         }
+                        own_stop = false;
                         continue;
                     }
                     // Replace it: stop in a detached task, then look again.
-                    self.stop_if_current(&server);
+                    // Only if THIS call moved it to `Stopping` is the
+                    // replacement its own.
+                    own_stop = self.stop_if_current(&server);
                 }
                 Step::Start(poison) => {
                     let fut = start();
@@ -361,12 +380,17 @@ impl<T: Stoppable> Lifecycle<T> {
         });
     }
 
-    fn stop_if_current(self: &Arc<Self>, server: &Arc<T>) {
-        self.stop_current_if(|cur| Arc::ptr_eq(cur, server));
+    fn stop_if_current(self: &Arc<Self>, server: &Arc<T>) -> bool {
+        self.stop_current_if_inner(|cur| Arc::ptr_eq(cur, server))
     }
 
     /// Moves the running server to `Stopping` (detached stop) when `pred` holds.
     pub fn stop_current_if(self: &Arc<Self>, pred: impl Fn(&Arc<T>) -> bool) {
+        self.stop_current_if_inner(pred);
+    }
+
+    /// Same; true when this call is the one that began the stop.
+    fn stop_current_if_inner(self: &Arc<Self>, pred: impl Fn(&Arc<T>) -> bool) -> bool {
         let guard = Poison::new(self);
         let to_stop = {
             let mut st = self.lock();
@@ -379,11 +403,13 @@ impl<T: Stoppable> Lifecycle<T> {
                 _ => None,
             }
         };
+        let began = to_stop.is_some();
         match to_stop {
             Some(server) => self.spawn_stop(server, guard),
             None => guard.disarm_owned(),
         }
         self.bump();
+        began
     }
 
     /// Asks for a stop without waiting: a running server goes to `Stopping`; a
@@ -415,6 +441,10 @@ impl<T: Stoppable> Lifecycle<T> {
     /// Stops whatever is running and waits for it, with a deadline of its own
     /// that nothing can lengthen. If it expires the state becomes `StopFailed`
     /// and this returns (the Job Object kills the rest when ORION exits).
+    /// The deadline may be shorter than a start in progress (`START_DEADLINE`):
+    /// that is deliberate and fails closed. The state is `StopFailed`, so the
+    /// late start finishes in `run_start`, which kills the newcomer and never
+    /// hands it out; anything left is removed by the Job Object (kill-on-close).
     pub async fn shutdown(self: &Arc<Self>) {
         self.request_stop();
         let limit = Duration::from_millis(self.shutdown_ms.load(Ordering::SeqCst));
@@ -518,6 +548,34 @@ mod tests {
         let r = within(lc.acquire(&start, unhealthy)).await;
         assert!(matches!(r, Err(ProviderError::StopUnconfirmed(_))));
         assert_eq!(starts.load(Ordering::SeqCst), 0, "no arrancó nada");
+    }
+
+    /// A call that had to wait for a stop it did not begin never starts a
+    /// server afterwards: it fails and the caller may retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_waited_for_someone_elses_stop_does_not_start_a_server() {
+        let lc = Lifecycle::<Fake>::new("el servidor de prueba");
+        let fake = Arc::new(Fake::default());
+        fake.confirmed.store(true, Ordering::SeqCst);
+        lc.install(fake.clone());
+        lc.request_stop();
+        within(fake.stop_started.notified()).await;
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let start = move || -> BoxFuture<'static, Result<Arc<Fake>, StartError>> {
+            counter.fetch_add(1, Ordering::SeqCst);
+            not_installed()
+        };
+        let waiter = {
+            let lc = lc.clone();
+            tokio::spawn(async move { lc.acquire(start, unhealthy).await.err() })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fake.release.notify_one();
+        let r = within(waiter).await;
+        assert!(matches!(r, Ok(Some(ProviderError::Blocked(_)))), "{r:?}");
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "no arrancó nada");
+        assert!(lc.is_idle());
     }
 
     #[tokio::test(start_paused = true)]
@@ -658,14 +716,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_during_the_health_check_is_never_handed_out() {
-        // Stop confirmed: the stopped server is not returned; a new start runs.
+        // Stop confirmed: the stopped server is not returned and this call does
+        // not start another one either (it did not begin the stop).
         let (r, starts) = slow_health_then_stop(true).await;
-        assert!(
-            matches!(r, Err(ProviderError::NotInstalled(_))),
-            "{:?}",
-            r.err()
-        );
-        assert_eq!(starts, 1);
+        assert!(matches!(r, Err(ProviderError::Blocked(_))), "{:?}", r.err());
+        assert_eq!(starts, 0);
         // Stop not confirmed: nothing is returned and nothing is started.
         let (r, starts) = slow_health_then_stop(false).await;
         assert!(

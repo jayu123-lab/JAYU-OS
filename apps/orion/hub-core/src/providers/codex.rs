@@ -733,6 +733,10 @@ impl TurnAcc {
                 }
             }
             "orion/blocked" => TurnStep::Finished(Err(blocked_tools())),
+            // The reader could not answer a request of the app server.
+            "orion/stuck" => TurnStep::Finished(Err(ProviderError::Protocol(
+                "Codex dejó de responder".into(),
+            ))),
             "thread/tokenUsage/updated" => {
                 if let Some(total) = params.get("tokenUsage").and_then(|t| t.get("total")) {
                     self.usage = Some(Usage {
@@ -889,23 +893,49 @@ impl Stoppable for Client {
     }
 }
 
-/// Writes one JSON line. The lock and the write share one deadline
-/// (`WRITE_TIMEOUT`): a stream that timed out is not usable any more.
-async fn write_line<W: AsyncWrite + Unpin>(stdin: &Mutex<W>, value: &Value) -> std::io::Result<()> {
+/// Why a line was not written.
+enum LineError {
+    /// The stream is unusable (I/O error or deadline): the process is stuck.
+    Io,
+    /// The pre-write check said no; nothing was written, the stream is fine.
+    Refused(ProviderError),
+}
+
+/// Writes one JSON line. The lock and the write share ONE absolute deadline: a
+/// stream that timed out is not usable any more. `check` runs once the stdin
+/// lock is held and right before the first byte is written, with no await in
+/// between: whatever it verifies is still true when the write begins.
+async fn write_line_with<W: AsyncWrite + Unpin>(
+    stdin: &Mutex<W>,
+    value: &Value,
+    deadline: tokio::time::Instant,
+    check: impl FnOnce() -> ProviderResult<()>,
+) -> Result<(), LineError> {
     let mut line = value.to_string();
     line.push('\n');
     let write = async {
         let mut w = stdin.lock().await;
-        w.write_all(line.as_bytes()).await?;
-        w.flush().await
+        check().map_err(LineError::Refused)?;
+        w.write_all(line.as_bytes())
+            .await
+            .map_err(|_| LineError::Io)?;
+        w.flush().await.map_err(|_| LineError::Io)
     };
-    tokio::time::timeout(WRITE_TIMEOUT, write)
+    tokio::time::timeout_at(deadline, write)
         .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
+        .unwrap_or(Err(LineError::Io))
+}
+
+/// Writes one JSON line within `WRITE_TIMEOUT`.
+async fn write_line<W: AsyncWrite + Unpin>(stdin: &Mutex<W>, value: &Value) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+    write_line_with(stdin, value, deadline, || Ok(()))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "la escritura a Codex no terminó a tiempo",
-            ))
+            )
         })
 }
 
@@ -921,11 +951,28 @@ impl Client {
         self.request_within(method, params, REQUEST_TIMEOUT).await
     }
 
+    /// `timeout` covers the write AND the answer together.
     async fn request_within(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
+    ) -> ProviderResult<Value> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.request_checked(method, params, deadline, || Ok(()))
+            .await
+    }
+
+    /// Sends a request and waits for its answer, both before the absolute
+    /// `deadline` (the write gets at most `WRITE_TIMEOUT` of it). `check` runs
+    /// under the stdin lock right before the write; if it refuses, nothing is
+    /// sent and its error is returned.
+    async fn request_checked(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: tokio::time::Instant,
+        check: impl FnOnce() -> ProviderResult<()>,
     ) -> ProviderResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -935,12 +982,20 @@ impl Client {
         } else {
             json!({ "id": id, "method": method, "params": params })
         };
-        if write_line(&self.stdin, &msg).await.is_err() {
-            lock(&self.pending).remove(&id);
-            self.write_failed();
-            return Err(ProviderError::Protocol("Codex dejó de responder".into()));
+        let write_deadline = deadline.min(tokio::time::Instant::now() + WRITE_TIMEOUT);
+        match write_line_with(&self.stdin, &msg, write_deadline, check).await {
+            Ok(()) => {}
+            Err(LineError::Refused(e)) => {
+                lock(&self.pending).remove(&id);
+                return Err(e);
+            }
+            Err(LineError::Io) => {
+                lock(&self.pending).remove(&id);
+                self.write_failed();
+                return Err(ProviderError::Protocol("Codex dejó de responder".into()));
+            }
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err((_, message)))) => Err(map_text_error(&message)),
             Ok(Err(_)) => Err(ProviderError::Protocol(
@@ -1017,8 +1072,12 @@ async fn reader_task(
                     }
                 };
                 if write_line(&stdin, &reply).await.is_err() {
-                    // The app server waits for this reply: it is stuck.
+                    // The app server waits for this reply: it is stuck. The turn
+                    // in progress ends with an error instead of waiting for it.
                     alive.store(false, Ordering::SeqCst);
+                    if let Some(sub) = lock(&subscriber).as_ref() {
+                        let _ = sub.send(json!({ "method": "orion/stuck", "params": {} }));
+                    }
                 }
                 if denial.forbidden
                     && let Some(sub) = lock(&subscriber).as_ref()
@@ -1801,10 +1860,17 @@ async fn run_turn(
 
     // Lazy on purpose: the check runs at the first poll, right before the
     // request is written, with no await in between.
+    // The check is repeated under the stdin lock, right before the first byte.
     let start = async {
         ensure_current(client)?;
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
         client
-            .request("turn/start", build_turn_start(&thread_id, request))
+            .request_checked(
+                "turn/start",
+                build_turn_start(&thread_id, request),
+                deadline,
+                || ensure_current(client),
+            )
             .await
     };
     tokio::pin!(start);
@@ -1876,6 +1942,7 @@ mod tests {
                 content: "hola".into(),
             }],
             max_output_tokens: None,
+            reserved_output_tokens: None,
         }
     }
 
@@ -2319,6 +2386,10 @@ mod tests {
         assert!(matches!(
             acc.feed(&json!({"method":"orion/blocked","params":{}})),
             TurnStep::Finished(Err(ProviderError::Blocked(_)))
+        ));
+        assert!(matches!(
+            acc.feed(&json!({"method":"orion/stuck","params":{}})),
+            TurnStep::Finished(Err(ProviderError::Protocol(_)))
         ));
     }
 

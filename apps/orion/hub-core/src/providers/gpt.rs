@@ -1527,6 +1527,7 @@ mod tests {
                 },
             ],
             max_output_tokens: Some(500),
+            reserved_output_tokens: None,
         }
     }
 

@@ -154,6 +154,12 @@ pub struct ChatRequest {
     pub context: String,
     pub messages: Vec<ChatMessage>,
     pub max_output_tokens: Option<u32>,
+    /// Output tokens the orchestrator reserved in the daily budget for this
+    /// call (set by the orchestrator right before sending). An adapter that
+    /// cannot enforce `max_output_tokens` (OpenCode) must refuse to send when
+    /// the model of its own instance may answer with more than this.
+    #[serde(default)]
+    pub reserved_output_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1046,7 +1046,7 @@ async fn run_message(
     }
     // The price is checked in THE SAME instance that will get the message.
     let cost = tokio::select! {
-        r = verify_model_cost(server, &request.model) => r,
+        r = verify_model_cost(server, &request.model, request.reserved_output_tokens) => r,
         () = cancel.cancelled() => Err(ProviderError::Cancelled),
     };
     if let Err(e) = cost {
@@ -1071,6 +1071,11 @@ async fn run_message(
         );
     };
 
+    // The checks above awaited: the server may have started to stop meanwhile.
+    // No await between this check and the start of the session request.
+    if let Err(e) = ensure_current(life, server) {
+        return (Err(e), true);
+    }
     let session = match server
         .call(Method::POST, "/session", Some(&build_session_body()))
         .await
@@ -1131,8 +1136,16 @@ fn ensure_current(life: &Lifecycle<Server>, server: &Arc<Server>) -> ProviderRes
 
 /// Reads the catalog of THIS server and requires the model to be there and
 /// `Free` (every duplicate of the id too). Anything else, or a catalog that
-/// cannot be read, is `CostBlocked`.
-async fn verify_model_cost(server: &Server, model: &str) -> ProviderResult<()> {
+/// cannot be read, is `CostBlocked`. The message body cannot cap the output
+/// (OpenAPI `additionalProperties: false`), so the output limit of THIS
+/// instance's catalog must not exceed what the orchestrator reserved
+/// (`reserved`): a larger or unknown limit is `CostBlocked`. `None` means the
+/// caller reserved nothing to compare with.
+async fn verify_model_cost(
+    server: &Server,
+    model: &str,
+    reserved: Option<u64>,
+) -> ProviderResult<()> {
     let blocked = |why: &str| ProviderError::CostBlocked(format!("{why} ({model})"));
     let cfg = server
         .call(Method::GET, "/config/providers", None)
@@ -1147,13 +1160,23 @@ async fn verify_model_cost(server: &Server, model: &str) -> ProviderResult<()> {
             "este servidor de OpenCode no lista el modelo o está excluido",
         ));
     }
-    if same.all(|m| m.cost == CostClass::Free) {
-        Ok(())
-    } else {
-        Err(blocked(
+    let same: Vec<&ModelInfo> = same.collect();
+    if !same.iter().all(|m| m.cost == CostClass::Free) {
+        return Err(blocked(
             "OpenCode no informa coste 0 verificable para el modelo",
-        ))
+        ));
     }
+    // Every duplicate must fit in the reservation; an unknown limit does not.
+    if let Some(reserved) = reserved
+        && !same
+            .iter()
+            .all(|m| m.output_limit.is_some_and(|l| l <= reserved))
+    {
+        return Err(blocked(
+            "el límite de salida del modelo en este servidor supera lo reservado",
+        ));
+    }
+    Ok(())
 }
 
 async fn stream_session(
@@ -1507,6 +1530,7 @@ mod tests {
                 content: "hola".into(),
             }],
             max_output_tokens: None,
+            reserved_output_tokens: None,
         };
         let Some(b) = build_message_body(&req, &["mi_tool".to_owned()]) else {
             panic!("body");
@@ -1535,6 +1559,7 @@ mod tests {
                 content: "hola".into(),
             }],
             max_output_tokens: Some(100),
+            reserved_output_tokens: None,
         };
         let Some(b) = build_message_body(&req, &[]) else {
             panic!("body");
@@ -1714,6 +1739,7 @@ mod tests {
                 content: "hola".into(),
             }],
             max_output_tokens: None,
+            reserved_output_tokens: None,
         }
     }
 
@@ -1854,9 +1880,9 @@ mod tests {
         assert!(
             matches!(
                 r,
-                Ok(Err(
-                    ProviderError::NotInstalled(_) | ProviderError::Cancelled
-                ))
+                Ok(Err(ProviderError::Blocked(_)
+                    | ProviderError::NotInstalled(_)
+                    | ProviderError::Cancelled))
             ),
             "{r:?}"
         );
@@ -1980,7 +2006,7 @@ mod tests {
     }
 
     /// A health check that is slow while a stop begins: the stopped server is
-    /// never handed out and the message is never POSTed.
+    /// never handed out, no second server starts and the message is never POSTed.
     #[tokio::test]
     async fn a_stop_during_a_slow_health_check_posts_nothing() {
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -2018,11 +2044,10 @@ mod tests {
         .await;
         gate.notify_one(); // the OLD server answers "healthy" after its stop
         let r = within(sender).await;
-        // The stopped server was not used; a new start was attempted (no exe).
-        assert!(
-            matches!(r, Ok(Err(ProviderError::NotInstalled(_)))),
-            "{r:?}"
-        );
+        // The stopped server was not used and NO new start was attempted (that
+        // would be `NotInstalled` here): the call fails and says to retry.
+        assert!(matches!(r, Ok(Err(ProviderError::Blocked(_)))), "{r:?}");
+        assert!(adapter.inner.life.is_idle(), "nadie arrancó otro servidor");
         let lines = lines_of(&seen);
         assert!(
             lines.iter().all(|l| l.starts_with("GET /global/health")),
@@ -2108,6 +2133,51 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().all(|l| !l.contains("/message")), "{lines:?}");
+        adapter.shutdown().await;
+    }
+
+    /// The output limit of THIS instance's catalog must fit in what was
+    /// reserved: more (or unknown while a figure was reserved) is blocked.
+    #[tokio::test]
+    async fn an_output_limit_above_the_reservation_is_cost_blocked_without_any_post() {
+        let mut m = model("big-pickle", 0.0, 0.0);
+        m["limit"] = json!({"context": 100_000, "output": 8_000});
+        let catalog = json!({"providers":[{"id":"opencode","models":{"big-pickle": m}}],
+            "default":{}})
+        .to_string();
+        let Some((base, seen)) = route_stub(vec![
+            route("GET /global/health", 200, HEALTHY),
+            route("GET /config/providers", 200, catalog),
+            route("POST /session", 500, "{}"),
+        ])
+        .await
+        else {
+            return;
+        };
+        let Some(adapter) = adapter_with_server(base, (Duration::ZERO, false)) else {
+            return;
+        };
+        // Reserved 1 024 < 8 000 of the catalog: blocked, nothing POSTed.
+        let mut req = test_request();
+        req.reserved_output_tokens = Some(1_024);
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(req, tx, CancellationToken::new())).await;
+        assert!(matches!(r, Err(ProviderError::CostBlocked(_))), "{r:?}");
+        assert!(lines_of(&seen).iter().all(|l| l.starts_with("GET ")));
+        // Reserved 8 000 = limit: passes and reaches the session creation.
+        let mut req = test_request();
+        req.reserved_output_tokens = Some(8_000);
+        let (tx, _rx) = mpsc::channel(16);
+        let r = within(adapter.send(req, tx, CancellationToken::new())).await;
+        assert!(
+            matches!(r, Err(ProviderError::Http { status: 500, .. })),
+            "{r:?}"
+        );
+        assert!(
+            lines_of(&seen)
+                .iter()
+                .any(|l| l.starts_with("POST /session "))
+        );
         adapter.shutdown().await;
     }
 
@@ -2206,10 +2276,16 @@ mod tests {
         let r = within(adapter.models()).await;
         assert!(matches!(r, Err(ProviderError::Protocol(_))), "{r:?}");
         assert!(adapter.inner.life.is_idle());
+        // Handed out, the adapter would go on to read the catalog. Only that is
+        // asserted: under the parallel test run a stray request from another
+        // test's adapter can land on this ephemeral port, so "every line is a
+        // health check" was flaky without saying anything about this adapter.
+        let lines = lines_of(&seen);
         assert!(
-            lines_of(&seen)
+            !lines
                 .iter()
-                .all(|l| l.starts_with("GET /global/health"))
+                .any(|l| l.starts_with("GET /config/providers") || l.starts_with("POST ")),
+            "{lines:?}"
         );
     }
 

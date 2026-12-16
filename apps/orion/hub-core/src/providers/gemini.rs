@@ -705,6 +705,7 @@ mod tests {
                 content: content.into(),
             }],
             max_output_tokens: None,
+            reserved_output_tokens: None,
         }
     }
 
