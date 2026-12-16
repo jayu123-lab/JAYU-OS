@@ -38,10 +38,9 @@ fn provider_of(text: &str) -> Res<ProviderId> {
 
 fn adapter_of(state: &AppState, provider: ProviderId) -> Res<Arc<dyn ProviderAdapter>> {
     state
-        .adapters
-        .iter()
+        .adapters()
+        .into_iter()
         .find(|a| a.id() == provider)
-        .cloned()
         .ok_or_else(|| UiError::invalid("proveedor no disponible"))
 }
 
@@ -87,10 +86,15 @@ fn find_conversation(state: &AppState, id: i64) -> Res<ConversationInfo> {
 
 // ------------------------------------------------------------------- hub_*
 
-#[tauri::command]
-pub async fn hub_status(state: St<'_>) -> Res<Value> {
-    let queries = state.adapters.iter().map(|adapter| async move {
-        let id = adapter.id();
+const UNPROBED: &str = "Sin comprobar. Pulsa «Comprobar» para consultar.";
+
+/// Status of one adapter. With `probe` false nothing is launched and no
+/// network is used: the answer is "unknown", except for GPT, whose status only
+/// reads the saved session.
+async fn status_item(adapter: Arc<dyn ProviderAdapter>, probe: bool) -> Value {
+    let id = adapter.id();
+    let cheap = id == ProviderId::OpenAiGpt;
+    let mut item = if probe || cheap {
         let (status, quota) = tokio::join!(
             tokio::time::timeout(STATUS_TIMEOUT, adapter.status()),
             tokio::time::timeout(STATUS_TIMEOUT, adapter.quota()),
@@ -106,16 +110,72 @@ pub async fn hub_status(state: St<'_>) -> Res<Value> {
             ),
         };
         let quota = quota.unwrap_or_else(|_| orion_hub_core::provider::QuotaInfo::unknown());
-        let mut item = json!({
+        json!({
             "provider": id.as_str(),
             "auth": auth,
             "detail": detail,
             "quota": serde_json::to_value(&quota).unwrap_or(Value::Null),
-        });
-        redact_strings(&mut item);
-        item
-    });
+        })
+    } else {
+        let mut quota = orion_hub_core::provider::QuotaInfo::unknown();
+        quota.summary = "Sin comprobar".into();
+        json!({
+            "provider": id.as_str(),
+            "auth": {"state": "unknown", "reason": UNPROBED},
+            "detail": Value::Null,
+            "quota": serde_json::to_value(&quota).unwrap_or(Value::Null),
+        })
+    };
+    if let Some(map) = item.as_object_mut() {
+        map.insert("probed".into(), json!(probe));
+    }
+    redact_strings(&mut item);
+    item
+}
+
+/// `probe` false (default): no process is launched. `probe` true: asks the
+/// providers (all, or just `provider`).
+#[tauri::command]
+pub async fn hub_status(
+    state: St<'_>,
+    probe: Option<bool>,
+    provider: Option<String>,
+) -> Res<Value> {
+    let probe = probe.unwrap_or(false);
+    let only = provider.as_deref().map(provider_of).transpose()?;
+    let queries = state
+        .adapters()
+        .into_iter()
+        .filter(|a| only.is_none_or(|id| a.id() == id))
+        .map(|adapter| status_item(adapter, probe));
     Ok(Value::Array(futures_util::future::join_all(queries).await))
+}
+
+/// A fresh quota reading for one provider (the UI's refresh button).
+#[tauri::command]
+pub async fn hub_refresh_quota(state: St<'_>, provider: String) -> Res<Value> {
+    let id = provider_of(&provider)?;
+    let orch = state.orchestrator()?;
+    let quota = tokio::time::timeout(STATUS_TIMEOUT, orch.refresh_quota(id))
+        .await
+        .map_err(|_| UiError::new("timeout", "el proveedor no respondió"))?
+        .map_err(|e| UiError::from(&e))?;
+    let mut value = serde_json::to_value(&quota).map_err(|e| UiError::internal(&e.to_string()))?;
+    redact_strings(&mut value);
+    Ok(value)
+}
+
+#[tauri::command]
+pub fn get_declarations(state: St<'_>) -> Res<Value> {
+    serde_json::to_value(state.declarations()?).map_err(|e| UiError::internal(&e.to_string()))
+}
+
+/// Only `gpt_plan_only_confirmed` and `gemini_plan_declared_free`. Both are
+/// the user's word; ORION cannot verify them.
+#[tauri::command]
+pub async fn set_declaration(state: St<'_>, name: String, value: bool) -> Res<Value> {
+    let declarations = state.set_declaration(&name, value).await?;
+    serde_json::to_value(declarations).map_err(|e| UiError::internal(&e.to_string()))
 }
 
 #[tauri::command]
@@ -420,9 +480,7 @@ pub async fn send_message(
     )?;
     let state: Arc<AppState> = Arc::clone(&state);
     let orch = state.orchestrator()?;
-    let slot = state
-        .begin_request()
-        .ok_or_else(|| UiError::new("limit_exceeded", "ya hay una petición en curso"))?;
+    let slot = state.begin_request().ok_or_else(UiError::busy)?;
     let request_id = slot.id.clone();
     let token = slot.token.clone();
     let emit: Emit = {
@@ -497,4 +555,30 @@ fn apply_personality(state: &AppState, personality: Personality) -> Res<()> {
         UiError::internal(&format!("no se pudo guardar la personalidad: {}", e.kind()))
     })?;
     state.replace_personality(personality)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orion_hub_core::mock::{MockProvider, Scenario};
+
+    #[tokio::test]
+    async fn status_without_probe_reports_unknown_and_does_not_ask_the_adapter() {
+        let mock = MockProvider::new(ProviderId::OpenAiCodex, Scenario::ok("x"));
+        let adapter: Arc<dyn ProviderAdapter> = mock;
+        let item = status_item(adapter, false).await;
+        assert_eq!(item["auth"]["state"], "unknown");
+        assert_eq!(item["auth"]["reason"], UNPROBED);
+        assert_eq!(item["probed"], false);
+        assert_eq!(item["quota"]["source"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn status_with_probe_asks_the_adapter() {
+        let mock = MockProvider::new(ProviderId::OpenAiCodex, Scenario::ok("x"));
+        let adapter: Arc<dyn ProviderAdapter> = mock;
+        let item = status_item(adapter, true).await;
+        assert_eq!(item["probed"], true);
+        assert_ne!(item["auth"]["reason"], UNPROBED);
+    }
 }

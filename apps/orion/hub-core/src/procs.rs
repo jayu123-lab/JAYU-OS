@@ -1,8 +1,10 @@
 //! Child-process hygiene shared by the adapters.
 //!
+//! - `adopt_current_process_into_job`: ORION joins a kill-on-close Job Object at
+//!   startup; every child and grandchild inherits it (no spawn-then-assign gap).
 //! - `spawn_managed`: starts a child with `kill_on_drop`, no console window and,
-//!   on Windows, inside a Job Object with `KILL_ON_JOB_CLOSE`, so the child dies
-//!   with ORION even if ORION crashes.
+//!   on Windows, only if ORION is in that job, so the child dies with ORION
+//!   even if ORION crashes.
 //! - `IdleTimer`: one timer per adapter (no polling) that fires a callback after
 //!   5 minutes without activity, and stays paused while a request is running.
 //! - small helpers: `find_executable`, `open_in_browser`, `iso_utc`.
@@ -24,47 +26,37 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------- Job Object
+//
+// Decision (revision #9): ORION puts ITSELF into one Job Object with
+// `KILL_ON_JOB_CLOSE` at startup (`adopt_current_process_into_job`). Every
+// child, grandchild and so on inherits the job when it is created, so there is
+// no window in which a child runs outside the job (the "spawn, then assign"
+// race of the old design). `spawn_managed` refuses to start anything when the
+// current process is not in that job, and checks the child afterwards.
+//
+// The job also has `BREAKAWAY_OK`, only so `open_in_browser` can start the
+// user's browser outside it (a browser must not die when ORION exits).
 
 #[cfg(windows)]
 mod job {
     use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::core::{BOOL, PCWSTR};
 
     /// Owns a Job Object handle. Closing it kills every process in the job.
-    pub struct Job(HANDLE);
+    struct Job(HANDLE);
 
     // SAFETY: a Job Object handle can be used and closed from any thread.
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
-
-    impl Job {
-        pub fn create_and_assign(process: *mut c_void) -> windows::core::Result<Self> {
-            // SAFETY: plain Win32 calls with valid arguments; the handle is closed
-            // in `Drop` (or right here on error).
-            unsafe {
-                let handle = CreateJobObjectW(None, PCWSTR::null())?;
-                let job = Self(handle);
-                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(
-                    job.0,
-                    JobObjectExtendedLimitInformation,
-                    std::ptr::addr_of!(info).cast::<c_void>(),
-                    u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                        .unwrap_or(0),
-                )?;
-                AssignProcessToJobObject(job.0, HANDLE(process))?;
-                Ok(job)
-            }
-        }
-    }
 
     impl Drop for Job {
         fn drop(&mut self) {
@@ -74,6 +66,80 @@ mod job {
             }
         }
     }
+
+    /// The job of this process. Lives until the process ends.
+    static PROCESS_JOB: OnceLock<Job> = OnceLock::new();
+
+    fn create_and_adopt() -> windows::core::Result<Job> {
+        // SAFETY: plain Win32 calls with valid arguments; the handle is closed
+        // by `Drop` (also on the error paths below).
+        unsafe {
+            let job = Job(CreateJobObjectW(None, PCWSTR::null())?);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(info).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                    .unwrap_or(0),
+            )?;
+            AssignProcessToJobObject(job.0, GetCurrentProcess())?;
+            Ok(job)
+        }
+    }
+
+    /// Idempotent and safe from several threads. Nested jobs need Windows 8 or
+    /// later. Exactly ONE job is ever created: closing a second one would kill
+    /// this very process (it is in every job it joined).
+    pub fn adopt_current_process() -> windows::core::Result<()> {
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _guard = CREATING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if PROCESS_JOB.get().is_some() {
+            return Ok(());
+        }
+        let job = create_and_adopt()?;
+        let _ = PROCESS_JOB.set(job); // cannot fail: we hold the lock
+        Ok(())
+    }
+
+    /// True when `process` is in ORION's job.
+    pub fn process_in_job(process: HANDLE) -> bool {
+        let Some(job) = PROCESS_JOB.get() else {
+            return false;
+        };
+        let mut result = BOOL(0);
+        // SAFETY: both handles are valid; `result` is a local out-parameter.
+        // The job handle is explicit (a NULL job would match ANY job).
+        let ok = unsafe { IsProcessInJob(process, Some(job.0), &mut result) };
+        ok.is_ok() && result.as_bool()
+    }
+
+    pub fn current_process_in_job() -> bool {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
+        process_in_job(unsafe { GetCurrentProcess() })
+    }
+}
+
+/// Puts the ORION process into a Job Object with kill-on-close. Call it once,
+/// first thing at startup, before any child is spawned. Children and
+/// grandchildren then die with ORION even if ORION crashes. Safe to call twice.
+///
+/// # Errors
+/// The OS refuses (for example a parent job that forbids nested jobs). After an
+/// error `spawn_managed` keeps refusing to start children.
+pub fn adopt_current_process_into_job() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        job::adopt_current_process().map_err(|e| std::io::Error::other(e.to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 // ------------------------------------------------------------- ManagedChild
@@ -81,8 +147,6 @@ mod job {
 /// A child process that cannot outlive ORION.
 pub struct ManagedChild {
     child: Child,
-    #[cfg(windows)]
-    _job: Option<job::Job>,
 }
 
 impl ManagedChild {
@@ -90,12 +154,15 @@ impl ManagedChild {
         self.child.id()
     }
 
-    /// True when the process was placed in a kill-on-close Job Object.
+    /// True when the process is in ORION's kill-on-close Job Object. It always
+    /// is for a `ManagedChild` on Windows: `spawn_managed` fails otherwise.
     #[must_use]
     pub fn in_job(&self) -> bool {
         #[cfg(windows)]
         {
-            self._job.is_some()
+            self.child
+                .raw_handle()
+                .is_some_and(|h| job::process_in_job(windows::Win32::Foundation::HANDLE(h)))
         }
         #[cfg(not(windows))]
         {
@@ -123,18 +190,43 @@ impl ManagedChild {
         self.child.wait().await
     }
 
-    /// Kills the process and waits for it. Safe to call twice.
+    /// Kills the process AND its descendants, and waits for it. Safe to call
+    /// twice. Launcher shims (npm, Chocolatey...) start the real program as a
+    /// child, so killing only the shim would leave the real one running.
     pub async fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(pid) = self.child.id() {
+            // The tree must be walked while the parent still exists.
+            // (Not `run_capture`: that would call `kill` again.)
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(mut killer) = cmd.spawn() {
+                let _ = tokio::time::timeout(Duration::from_secs(8), killer.wait()).await;
+            }
+        }
         let _ = self.child.kill().await;
     }
 }
 
 /// Starts `cmd` as a managed child: stdio piped, no console window,
-/// `kill_on_drop`, inside a Job Object with kill-on-close (Windows).
+/// `kill_on_drop`, inside ORION's Job Object with kill-on-close (Windows).
 ///
 /// # Errors
-/// Returns the OS error if the process cannot be started.
+/// Fails when the process cannot be started, when ORION itself is not in its
+/// Job Object (`adopt_current_process_into_job` was not called or failed), or
+/// when the new child is not in the job (it is killed before returning).
 pub fn spawn_managed(mut cmd: Command) -> std::io::Result<ManagedChild> {
+    #[cfg(windows)]
+    if !job::current_process_in_job() {
+        return Err(std::io::Error::other(
+            "ORION no está dentro de su Job Object: llama a adopt_current_process_into_job() al arrancar",
+        ));
+    }
     cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -142,19 +234,15 @@ pub fn spawn_managed(mut cmd: Command) -> std::io::Result<ManagedChild> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let child = cmd.spawn()?;
+    let managed = ManagedChild { child };
     #[cfg(windows)]
-    {
-        // If the job cannot be created the process still dies on drop
-        // (`kill_on_drop`); we only lose the "ORION crashed" protection.
-        let job = child
-            .raw_handle()
-            .and_then(|h| job::Job::create_and_assign(h).ok());
-        Ok(ManagedChild { child, _job: job })
+    if !managed.in_job() {
+        // `kill_on_drop` kills it when `managed` is dropped just below.
+        return Err(std::io::Error::other(
+            "el proceso hijo no quedó en el Job Object; se cancela",
+        ));
     }
-    #[cfg(not(windows))]
-    {
-        Ok(ManagedChild { child })
-    }
+    Ok(managed)
 }
 
 // ---------------------------------------------------------------- IdleTimer
@@ -377,16 +465,22 @@ pub fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // No shell: the URL goes as a single argument (like the official devkit).
-        std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(url)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
+        // The browser must outlive ORION, so it leaves ORION's kill-on-close
+        // job (`BREAKAWAY_OK`). If the OS refuses breakaway, start it normally.
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let start = |flags: u32| {
+            // No shell: the URL goes as a single argument (like the official devkit).
+            std::process::Command::new("rundll32")
+                .arg("url.dll,FileProtocolHandler")
+                .arg(url)
+                .creation_flags(flags)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+        };
+        start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(CREATE_NO_WINDOW))
     }
     #[cfg(not(windows))]
     {
@@ -503,6 +597,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn child_is_placed_in_a_job_object() {
+        adopt_current_process_into_job().unwrap_or_else(|e| panic!("adopt: {e}"));
+        adopt_current_process_into_job().unwrap_or_else(|e| panic!("adopt (2.ª vez): {e}"));
         let mut cmd = Command::new("ping");
         cmd.args(["-n", "30", "127.0.0.1"]);
         let Ok(mut child) = spawn_managed(cmd) else {
@@ -511,6 +607,16 @@ mod tests {
         assert!(child.in_job(), "el hijo no entró en el Job Object");
         assert!(child.id().is_some());
         child.kill().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_capture_runs_inside_the_job() {
+        adopt_current_process_into_job().unwrap_or_else(|e| panic!("adopt: {e}"));
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo", "hola"]);
+        let out = run_capture(cmd, Duration::from_secs(10)).await;
+        assert!(out.is_some_and(|o| o.success && o.stdout.contains("hola")));
     }
 
     #[test]

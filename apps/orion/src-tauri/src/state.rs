@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,19 +11,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use norbanner_orion::{Error as MemoryError, Memory};
+use norbanner_orion::{Error as MemoryError, Memory, Provider};
 use orion_hub_core::{
     cost::{CostGuard, UserAuthorizations},
     orchestrator::{Limits, Orchestrator},
     personality::Personality,
-    provider::ProviderAdapter,
+    provider::{ProviderAdapter, ProviderId},
     providers::{
         codex::CodexAdapter,
         gemini::{GeminiAdapter, GeminiConfig},
         gpt::GptAdapter,
         opencode::OpenCodeAdapter,
     },
-    secrets::{DpapiStore, SecretStore},
+    secrets::{DpapiStore, SecretError, SecretStore},
     vault::VaultCipher,
 };
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct AppState {
     pub dir: PathBuf,
-    pub adapters: Vec<Arc<dyn ProviderAdapter>>,
+    secrets: Arc<dyn SecretStore>,
+    adapters: RwLock<Vec<Arc<dyn ProviderAdapter>>>,
     pub memory: Arc<Mutex<Memory>>,
     orchestrator: RwLock<Arc<Orchestrator>>,
     pub settings: Mutex<Settings>,
@@ -63,6 +64,44 @@ fn build_orchestrator(
     ))
 }
 
+/// The declared GPT/Gemini facts live in the adapters at construction time, so
+/// a change builds a fresh adapter of that provider.
+fn build_adapter(
+    id: ProviderId,
+    sandbox: &Path,
+    secrets: &Arc<dyn SecretStore>,
+    settings: &Settings,
+) -> Arc<dyn ProviderAdapter> {
+    match id {
+        ProviderId::OpenAiGpt => Arc::new(GptAdapter::new(
+            Arc::clone(secrets),
+            settings.gpt_plan_only_confirmed,
+        )),
+        ProviderId::OpenAiCodex => Arc::new(CodexAdapter::new(sandbox.to_path_buf())),
+        ProviderId::GoogleGemini => Arc::new(GeminiAdapter::new(GeminiConfig::new(
+            sandbox.to_path_buf(),
+            settings.gemini_plan_declared_free,
+        ))),
+        ProviderId::OpenCode => Arc::new(OpenCodeAdapter::new(sandbox.to_path_buf())),
+    }
+}
+
+/// Why ORION could not open its memory, in words the user can act on. Nothing
+/// is ever deleted or recreated because of these.
+pub fn vault_message(error: &SecretError) -> String {
+    match error {
+        SecretError::MissingMemoryKey => "Falta la clave que protege la memoria de ORION, pero \
+            la base de datos existe. ORION no crea otra clave para no dejar el historial \
+            ilegible. No se ha borrado nada: restaura la clave (almacén de secretos de \
+            Windows de este usuario) o mueve la carpeta de datos."
+            .to_owned(),
+        SecretError::Corrupt => "La clave que protege la memoria de ORION está dañada. No se \
+            ha borrado ni recreado nada."
+            .to_owned(),
+        other => format!("no se pudo abrir la clave de la memoria: {other}"),
+    }
+}
+
 impl AppState {
     /// Opens ORION's own data. Any failure is returned as text; nothing is
     /// deleted or recreated (an existing database or key is never replaced).
@@ -70,23 +109,20 @@ impl AppState {
         settings::ensure_dirs(&dir).map_err(|e| format!("carpeta de datos: {e}"))?;
         let settings = settings::load(&dir);
         let store = Arc::new(DpapiStore::new(&dir));
-        let cipher = VaultCipher::from_store(store.as_ref()).map_err(|e| e.to_string())?;
-        let memory =
-            Memory::open_with_cipher(dir.join("memory").join("orion.sqlite3"), Box::new(cipher))
-                .map_err(|e| format!("memoria: {e}"))?;
+        // Decided BEFORE opening: opening creates the database file.
+        let database = dir.join("memory").join("orion.sqlite3");
+        let cipher =
+            VaultCipher::for_database(store.as_ref(), &database).map_err(|e| vault_message(&e))?;
+        let memory = Memory::open_with_cipher(database, Box::new(cipher))
+            .map_err(|e| format!("memoria: {e}"))?;
         let memory = Arc::new(Mutex::new(memory));
 
         let sandbox = dir.join("sandbox");
         let secrets: Arc<dyn SecretStore> = store;
-        let adapters: Vec<Arc<dyn ProviderAdapter>> = vec![
-            Arc::new(GptAdapter::new(secrets)),
-            Arc::new(CodexAdapter::new(sandbox.clone())),
-            Arc::new(GeminiAdapter::new(GeminiConfig::new(
-                sandbox.clone(),
-                settings.gemini_plan_declared_free,
-            ))),
-            Arc::new(OpenCodeAdapter::new(sandbox)),
-        ];
+        let adapters: Vec<Arc<dyn ProviderAdapter>> = Provider::ALL
+            .iter()
+            .map(|id| build_adapter(*id, &sandbox, &secrets, &settings))
+            .collect();
         let orchestrator = build_orchestrator(
             &adapters,
             &memory,
@@ -95,7 +131,8 @@ impl AppState {
         );
         Ok(Self {
             dir,
-            adapters,
+            secrets,
+            adapters: RwLock::new(adapters),
             memory,
             orchestrator: RwLock::new(orchestrator),
             settings: Mutex::new(settings),
@@ -106,6 +143,14 @@ impl AppState {
         })
     }
 
+    /// A snapshot of the adapters (cheap `Arc` clones).
+    pub fn adapters(&self) -> Vec<Arc<dyn ProviderAdapter>> {
+        self.adapters
+            .read()
+            .map(|a| a.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
     pub fn orchestrator(&self) -> Result<Arc<Orchestrator>, UiError> {
         self.orchestrator
             .read()
@@ -113,27 +158,105 @@ impl AppState {
             .map_err(|_| UiError::internal("el orquestador quedó bloqueado"))
     }
 
+    /// Takes the single request slot for a state change, so no request can
+    /// start meanwhile. Refused if one runs or an adapter still holds a slot
+    /// (a cancelled call frees it only when the adapter really returned).
+    fn exclusive(&self) -> Result<Exclusive<'_>, UiError> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(UiError::busy());
+        }
+        let guard = Exclusive { state: self };
+        if self.orchestrator()?.is_busy() {
+            return Err(UiError::busy());
+        }
+        Ok(guard)
+    }
+
     /// The orchestrator keeps the personality inside, so a change rebuilds it
     /// (adapters and memory are shared). Refused while a request runs.
     pub fn replace_personality(&self, personality: Personality) -> Result<(), UiError> {
-        if self.busy.load(Ordering::SeqCst) {
-            return Err(UiError::new(
-                "limit_exceeded",
-                "hay una petición en curso; espera a que termine",
-            ));
-        }
+        let _exclusive = self.exclusive()?;
         let auth = self
             .settings
             .lock()
             .map_err(|_| UiError::internal("ajustes bloqueados"))?
             .authorizations
             .clone();
-        let fresh = build_orchestrator(&self.adapters, &self.memory, personality, auth);
+        let fresh = build_orchestrator(&self.adapters(), &self.memory, personality, auth);
         *self
             .orchestrator
             .write()
             .map_err(|_| UiError::internal("el orquestador quedó bloqueado"))? = fresh;
         Ok(())
+    }
+
+    /// Changes one of the user's declarations (the only two names allowed),
+    /// saves it and rebuilds the affected adapter and the orchestrator.
+    /// Refused while a request runs; nothing changes if saving fails.
+    pub async fn set_declaration(&self, name: &str, value: bool) -> Result<Declarations, UiError> {
+        let provider = match name {
+            "gpt_plan_only_confirmed" => ProviderId::OpenAiGpt,
+            "gemini_plan_declared_free" => ProviderId::GoogleGemini,
+            _ => return Err(UiError::invalid("declaración no permitida")),
+        };
+        let old = {
+            let _exclusive = self.exclusive()?;
+            // Held until the end so a concurrent settings save cannot be lost.
+            let mut current = self
+                .settings
+                .lock()
+                .map_err(|_| UiError::internal("ajustes bloqueados"))?;
+            let mut next = current.clone();
+            match provider {
+                ProviderId::OpenAiGpt => next.gpt_plan_only_confirmed = value,
+                _ => next.gemini_plan_declared_free = value,
+            }
+            settings::save(&self.dir, &next).map_err(|e| {
+                UiError::internal(&format!("no se pudo guardar settings.json: {}", e.kind()))
+            })?;
+            let fresh = build_adapter(provider, &self.dir.join("sandbox"), &self.secrets, &next);
+            let adapters = {
+                let mut guard = self
+                    .adapters
+                    .write()
+                    .map_err(|_| UiError::internal("adaptadores bloqueados"))?;
+                let slot = guard.iter_mut().find(|a| a.id() == provider);
+                let old = slot.map(|slot| std::mem::replace(slot, fresh));
+                (guard.clone(), old)
+            };
+            let rebuilt = build_orchestrator(
+                &adapters.0,
+                &self.memory,
+                Personality::load(&self.dir),
+                next.authorizations.clone(),
+            );
+            *self
+                .orchestrator
+                .write()
+                .map_err(|_| UiError::internal("el orquestador quedó bloqueado"))? = rebuilt;
+            *current = next;
+            adapters.1
+        };
+        // The replaced adapter is idle (no request ran); stop anything it started.
+        if let Some(old) = old {
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, old.shutdown()).await;
+        }
+        self.declarations()
+    }
+
+    pub fn declarations(&self) -> Result<Declarations, UiError> {
+        let s = self
+            .settings
+            .lock()
+            .map_err(|_| UiError::internal("ajustes bloqueados"))?;
+        Ok(Declarations {
+            gpt_plan_only_confirmed: s.gpt_plan_only_confirmed,
+            gemini_plan_declared_free: s.gemini_plan_declared_free,
+        })
     }
 
     pub fn with_memory<T>(
@@ -191,7 +314,8 @@ impl AppState {
                 token.cancel();
             }
         }
-        let stops = self.adapters.iter().map(|a| a.shutdown());
+        let adapters = self.adapters();
+        let stops = adapters.iter().map(|a| a.shutdown());
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, futures_util::future::join_all(stops)).await;
     }
 
@@ -212,6 +336,24 @@ impl AppState {
     }
 }
 
+/// The user's two declarations, as the UI reads them.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct Declarations {
+    pub gpt_plan_only_confirmed: bool,
+    pub gemini_plan_declared_free: bool,
+}
+
+/// Frees the slot taken by `AppState::exclusive`.
+struct Exclusive<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for Exclusive<'_> {
+    fn drop(&mut self) {
+        self.state.busy.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Holds the request slot; freed (token removed, slot open) on drop, also if
 /// the task panics.
 pub struct RequestSlot {
@@ -226,5 +368,28 @@ impl Drop for RequestSlot {
             map.remove(&self.id);
         }
         self.state.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_messages_say_nothing_was_touched() {
+        let missing = vault_message(&SecretError::MissingMemoryKey);
+        assert!(missing.contains("No se ha borrado nada"));
+        let corrupt = vault_message(&SecretError::Corrupt);
+        assert!(corrupt.contains("dañada") && corrupt.contains("ni recreado"));
+    }
+
+    #[test]
+    fn every_provider_gets_an_adapter_of_its_own_id() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(orion_hub_core::secrets::MemoryStore::new());
+        let dir = std::env::temp_dir();
+        for id in Provider::ALL {
+            let adapter = build_adapter(id, &dir, &secrets, &Settings::default());
+            assert_eq!(adapter.id(), id);
+        }
     }
 }

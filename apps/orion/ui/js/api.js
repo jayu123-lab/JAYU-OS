@@ -29,7 +29,11 @@ export function appWindow() {
 }
 
 export const api = {
-  hubStatus: () => call('hub_status'),
+  // probe:false no lanza nada (estado sin comprobar); probe:true consulta (a todos o solo a `provider`).
+  hubStatus: (probe = false, provider) => call('hub_status', provider ? { probe, provider } : { probe }),
+  refreshQuota: (provider) => call('hub_refresh_quota', { provider }),
+  getDeclarations: () => call('get_declarations'),
+  setDeclaration: (name, value) => call('set_declaration', { name, value }),
   connect: (provider) => call('hub_connect', { provider }),
   disconnect: (provider) => call('hub_disconnect', { provider }),
   models: (provider) => call('hub_models', { provider }),

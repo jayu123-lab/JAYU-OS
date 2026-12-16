@@ -8,10 +8,12 @@ use norbanner_orion::{Memory, Origin};
 use orion_hub_core::{
     consent::{self, NO_CONSENT_NOTICE},
     orchestrator::Limits,
+    provider::ProviderId,
     redact::redact,
-    secrets::{MemoryStore, SecretStore},
+    secrets::{MemoryStore, SecretError, SecretStore},
     vault::VaultCipher,
 };
+use std::sync::atomic::Ordering;
 
 #[test]
 fn conversations_persist_after_reopening_the_database() {
@@ -19,9 +21,8 @@ fn conversations_persist_after_reopening_the_database() {
     let path = dir.path().join("memory.db");
     let store = MemoryStore::new();
     let (project, conversation) = {
-        let memory =
-            Memory::open_with_cipher(&path, Box::new(VaultCipher::from_store(&store).unwrap()))
-                .unwrap();
+        let cipher = VaultCipher::for_database(&store, &path).unwrap();
+        let memory = Memory::open_with_cipher(&path, Box::new(cipher)).unwrap();
         let project = memory.project("alfa").unwrap();
         let conversation = memory.conversation(Some(project), "charla").unwrap();
         memory
@@ -46,9 +47,8 @@ fn conversations_persist_after_reopening_the_database() {
             .unwrap();
         (project, conversation)
     };
-    let reopened =
-        Memory::open_with_cipher(&path, Box::new(VaultCipher::from_store(&store).unwrap()))
-            .unwrap();
+    let cipher = VaultCipher::for_database(&store, &path).unwrap();
+    let reopened = Memory::open_with_cipher(&path, Box::new(cipher)).unwrap();
     let messages = reopened.messages(conversation).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].content, "mensaje secreto-12345");
@@ -175,19 +175,19 @@ async fn consent_is_per_provider() {
 fn secret_store_isolates_providers_and_orion() {
     let store = MemoryStore::new();
     store.set(GPT, "token", b"secreto-gpt").unwrap();
-    assert_eq!(store.get(GPT, "token").unwrap(), b"secreto-gpt");
-    assert!(store.get(GEMINI, "token").is_none());
-    assert!(store.get_orion("token").is_none());
+    assert_eq!(store.get(GPT, "token").unwrap().unwrap(), b"secreto-gpt");
+    assert!(store.get(GEMINI, "token").unwrap().is_none());
+    assert!(store.get_orion("token").unwrap().is_none());
     assert!(store.set(GPT, "../x", b"a").is_err());
     store.delete(GPT, "token").unwrap();
-    assert!(store.get(GPT, "token").is_none());
+    assert!(store.get(GPT, "token").unwrap().is_none());
 }
 
 #[test]
 fn vault_key_is_created_once_and_reused() {
     let store = MemoryStore::new();
-    let first = VaultCipher::from_store(&store).unwrap();
-    let second = VaultCipher::from_store(&store).unwrap();
+    let first = VaultCipher::from_store(&store, false).unwrap();
+    let second = VaultCipher::from_store(&store, true).unwrap();
     use norbanner_orion::Cipher;
     let sealed = first.seal(b"hola mundo").unwrap();
     assert!(!sealed.windows(4).any(|w| w == b"hola"));
@@ -212,15 +212,19 @@ fn dpapi_file_does_not_contain_the_secret_in_clear() {
         .join("refresh.bin");
     let bytes = std::fs::read(&file).unwrap();
     assert!(!bytes.windows(10).any(|w| w == b"super-secr"));
-    assert_eq!(store.get(GPT, "refresh").unwrap(), b"super-secreto-9876");
-    assert!(store.get(GEMINI, "refresh").is_none());
+    assert_eq!(
+        store.get(GPT, "refresh").unwrap().unwrap(),
+        b"super-secreto-9876"
+    );
+    assert!(store.get(GEMINI, "refresh").unwrap().is_none());
     // A file copied under another provider's folder cannot be opened there.
     let other = dir.path().join("secrets").join("google-gemini");
     std::fs::create_dir_all(&other).unwrap();
     std::fs::copy(&file, other.join("refresh.bin")).unwrap();
-    assert!(store.get(GEMINI, "refresh").is_none());
+    // Not "absent": a file that cannot be decrypted is an error.
+    assert!(store.get(GEMINI, "refresh").is_err());
     store.delete(GPT, "refresh").unwrap();
-    assert!(store.get(GPT, "refresh").is_none());
+    assert!(store.get(GPT, "refresh").unwrap().is_none());
 }
 
 #[cfg(windows)]
@@ -229,7 +233,7 @@ fn memory_key_lives_in_the_orion_scope_protected_by_dpapi() {
     use orion_hub_core::secrets::DpapiStore;
     let dir = tempfile::tempdir().unwrap();
     let store = DpapiStore::new(dir.path());
-    let _ = VaultCipher::from_store(&store).unwrap();
+    let _ = VaultCipher::from_store(&store, false).unwrap();
     assert!(
         dir.path()
             .join("secrets")
@@ -237,6 +241,114 @@ fn memory_key_lives_in_the_orion_scope_protected_by_dpapi() {
             .join("memory-key.bin")
             .exists()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_create_never_overwrites_and_read_errors_are_not_absence() {
+    use orion_hub_core::secrets::DpapiStore;
+    let dir = tempfile::tempdir().unwrap();
+    let store = DpapiStore::new(dir.path());
+    assert!(store.get_orion("memory-key").unwrap().is_none());
+    assert!(store.create_orion("memory-key", b"primera").unwrap());
+    assert!(!store.create_orion("memory-key", b"segunda").unwrap());
+    assert_eq!(store.get_orion("memory-key").unwrap().unwrap(), b"primera");
+    // A damaged file is an error, never "no key".
+    let file = dir
+        .path()
+        .join("secrets")
+        .join("orion")
+        .join("memory-key.bin");
+    std::fs::write(&file, b"basura").unwrap();
+    assert!(store.get_orion("memory-key").is_err());
+    assert!(VaultCipher::from_store(&store, false).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"basura", "no se pisa");
+}
+
+/// A store that can fail reads and counts writes.
+#[derive(Default)]
+struct FlakyStore {
+    inner: MemoryStore,
+    fail_reads: std::sync::atomic::AtomicBool,
+    creates: std::sync::atomic::AtomicUsize,
+    sets: std::sync::atomic::AtomicUsize,
+    /// A "second process" stores this key right before our create.
+    race_key: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl SecretStore for FlakyStore {
+    fn get(&self, p: ProviderId, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        self.inner.get(p, key)
+    }
+    fn set(&self, p: ProviderId, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        self.inner.set(p, key, value)
+    }
+    fn delete(&self, p: ProviderId, key: &str) -> Result<(), SecretError> {
+        self.inner.delete(p, key)
+    }
+    fn get_orion(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(SecretError::Store("fallo simulado de DPAPI".into()));
+        }
+        self.inner.get_orion(key)
+    }
+    fn set_orion(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        self.sets.fetch_add(1, Ordering::SeqCst);
+        self.inner.set_orion(key, value)
+    }
+    fn create_orion(&self, key: &str, value: &[u8]) -> Result<bool, SecretError> {
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        if let Some(other) = self.race_key.lock().unwrap().take() {
+            self.inner.create_orion(key, &other)?;
+        }
+        self.inner.create_orion(key, value)
+    }
+}
+
+#[test]
+fn a_failing_secret_store_never_makes_a_new_memory_key() {
+    let store = FlakyStore::default();
+    store.fail_reads.store(true, Ordering::SeqCst);
+    // Neither with nor without an existing database.
+    for database_exists in [false, true] {
+        let error = VaultCipher::from_store(&store, database_exists)
+            .err()
+            .unwrap();
+        assert!(matches!(error, SecretError::Store(_)), "{error}");
+    }
+    assert_eq!(store.creates.load(Ordering::SeqCst), 0);
+    assert_eq!(store.sets.load(Ordering::SeqCst), 0);
+    // After the failure goes away nothing was left behind.
+    store.fail_reads.store(false, Ordering::SeqCst);
+    assert!(store.inner.get_orion("memory-key").unwrap().is_none());
+}
+
+#[test]
+fn a_missing_key_next_to_an_existing_database_is_an_error_not_a_new_key() {
+    let store = FlakyStore::default();
+    let error = VaultCipher::from_store(&store, true).err().unwrap();
+    assert!(matches!(error, SecretError::MissingMemoryKey));
+    assert!(error.to_string().contains("no se crea otra"));
+    assert_eq!(store.creates.load(Ordering::SeqCst), 0);
+    // A key of the wrong size is corrupt, not replaced.
+    store.inner.set_orion("memory-key", b"corta").unwrap();
+    let error = VaultCipher::from_store(&store, false).err().unwrap();
+    assert!(matches!(error, SecretError::Corrupt));
+    assert_eq!(store.creates.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn two_processes_creating_the_key_end_up_with_the_same_one() {
+    use norbanner_orion::Cipher;
+    let store = FlakyStore::default();
+    let other = [7u8; 32];
+    *store.race_key.lock().unwrap() = Some(other.to_vec());
+    let ours = VaultCipher::from_store(&store, false).unwrap();
+    assert_eq!(store.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(store.sets.load(Ordering::SeqCst), 0, "nunca se sobrescribe");
+    let theirs = VaultCipher::from_key(other);
+    let sealed = theirs.seal(b"dato").unwrap();
+    assert_eq!(ours.open(&sealed).unwrap(), b"dato");
 }
 
 #[test]

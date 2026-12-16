@@ -1,7 +1,8 @@
 // Configuración: Cuentas, Modelos, Consumo, Personalidad, Límites.
 import { h, openModal, clear, toast } from './render.js';
 import { api } from './api.js';
-import { state, PROVIDERS, providerName, authInfo, quotaLabel, usedPercent, costLabel, errorMessage } from './state.js';
+import { state, PROVIDERS, providerName, statusBadge, quotaLabel, usedPercent, costLabel, errorMessage, mergeStatuses, isConnected, statusOf, providerProblem } from './state.js';
+import { loadModels } from './models.js';
 
 const TABS = [
   ['cuentas', 'Cuentas'], ['modelos', 'Modelos'], ['consumo', 'Consumo'], ['personalidad', 'Personalidad ORION'], ['limites', 'Límites'],
@@ -30,12 +31,64 @@ export function openSettings(onChange) {
   show(current);
 }
 
-async function refreshStatus() { state.statuses = await api.hubStatus(); }
+// Sin sondeo salvo que se pida: solo «Comprobar» consulta a los proveedores.
+async function ensureStatuses() { if (!state.statuses.length) state.statuses = await api.hubStatus(false); }
+async function probeStatus(provider) {
+  const r = await api.hubStatus(true, provider);
+  state.statuses = provider ? mergeStatuses(state.statuses, r) : r;
+  for (const p of provider ? [provider] : PROVIDERS.map((x) => x.id)) await loadModels(p);
+}
+
+const DECLARATIONS = {
+  'openai-gpt': {
+    name: 'gpt_plan_only_confirmed',
+    label: 'Confirmo que mi cuenta no tiene créditos comprados: ORION puede usar el plan',
+    warning: 'OpenAI indica que el uso puede contar contra el plan o los créditos disponibles; ORION no puede verificarlo por modelo.',
+    confirm: 'Vas a declarar que tu cuenta de ChatGPT no tiene créditos comprados. OpenAI indica que el uso puede contar contra el plan o los créditos disponibles; ORION no puede verificarlo por modelo. Si no es cierto, podrías gastar créditos. ¿Confirmas?',
+  },
+  'google-gemini': {
+    name: 'gemini_plan_declared_free',
+    label: 'Declaro que uso el plan gratuito',
+    warning: 'No verificado; el envío de Gemini sigue bloqueado en esta fase hasta probar agy real.',
+    confirm: 'Vas a declarar que tu plan de Gemini es gratuito. ORION no puede verificarlo y el envío de Gemini sigue bloqueado en esta fase hasta probar agy real. ¿Confirmas?',
+  },
+};
+
+// Interruptor con aviso; al activarlo pide confirmación expresa.
+function declarationSwitch(provider, declared, onChanged) {
+  const d = DECLARATIONS[provider];
+  const cb = h('input', { attrs: { type: 'checkbox', id: `decl-${d.name}` } });
+  cb.checked = !!declared[d.name];
+  const apply = async (value) => {
+    try {
+      const r = await api.setDeclaration(d.name, value);
+      declared[d.name] = !!r[d.name];
+      if (provider === 'openai-gpt') await loadModels(provider); // el coste de los modelos cambia
+      onChanged();
+    } catch (e) { cb.checked = !value; toast(errorMessage(e), 'err'); }
+  };
+  cb.addEventListener('change', () => {
+    if (!cb.checked) { apply(false); return; }
+    cb.checked = false; // no queda activado hasta confirmar
+    openModal('Confirmar declaración', h('p', { text: d.confirm }), [
+      { label: 'Cancelar' },
+      { label: 'Sí, lo confirmo', primary: true, onClick: (close) => { close(); cb.checked = true; apply(true); } },
+    ]);
+  });
+  return h('div', { class: 'decl' },
+    h('label', { class: 'row switch-row', attrs: { for: cb.id } }, cb, h('span', { class: 'grow', text: d.label })),
+    h('p', { class: 'note warn', text: d.warning }));
+}
 
 async function viewCuentas(el, onChange) {
-  await refreshStatus();
+  await ensureStatuses();
+  const declared = await api.getDeclarations();
+  const reprobe = async (provider) => { try { await probeStatus(provider); } catch (e) { toast(errorMessage(e), 'err'); } render(); };
   const render = () => {
     clear(el);
+    el.appendChild(h('div', { class: 'row' },
+      h('p', { class: 'note grow', text: 'ORION no consulta a los proveedores al arrancar. Pulsa «Comprobar» para ver su estado.' }),
+      h('button', { class: 'btn', text: 'Comprobar todo', on: { click: () => reprobe() } })));
     for (const p of PROVIDERS) {
       const st = state.statuses.find((s) => s.provider === p.id);
       const card = h('div', { class: 'card glass' });
@@ -45,15 +98,16 @@ async function viewCuentas(el, onChange) {
         el.appendChild(card);
         continue;
       }
-      const a = authInfo(st.auth && st.auth.state);
+      const a = statusBadge(st);
       const info = h('div', { class: 'meta' });
       for (const k of ['account', 'plan', 'hint', 'reason', 'detail']) if (st.auth && st.auth[k]) info.appendChild(h('div', { text: `${LABELS[k]}: ${st.auth[k]}` }));
       if (st.detail) info.appendChild(h('div', { text: `Conexión: ${st.detail}` }));
       const actions = h('div', { class: 'row' });
       const slot = h('div', { class: 'note' });
       const s = st.auth && st.auth.state;
+      if (s === 'blocked') card.appendChild(h('p', { class: 'note err', text: providerProblem(st) }));
       if (s === 'connected' || s === 'expired' || s === 'pending') {
-        actions.appendChild(h('button', { class: 'btn', text: 'Desconectar', on: { click: async () => { try { await api.disconnect(p.id); await refreshStatus(); render(); } catch (e) { toast(errorMessage(e), 'err'); } } } }));
+        actions.appendChild(h('button', { class: 'btn', text: 'Desconectar', on: { click: async () => { try { await api.disconnect(p.id); await probeStatus(p.id); render(); } catch (e) { toast(errorMessage(e), 'err'); } } } }));
       }
       if (s !== 'connected' && s !== 'not_installed') {
         actions.appendChild(h('button', { class: 'btn primary', text: 'Conectar', on: { click: async () => {
@@ -63,8 +117,7 @@ async function viewCuentas(el, onChange) {
             if (r.kind === 'manual') slot.appendChild(h('pre', { class: 'codeblock' }, h('code', { text: r.instructions || '' })));
             else if (r.kind === 'browser_opened') slot.appendChild(h('span', { text: 'Se ha abierto el navegador para iniciar sesión.' + (r.url ? ' Dirección: ' + r.url : '') }));
             else if (r.kind === 'already_connected') slot.appendChild(h('span', { text: 'Ya estaba conectado.' }));
-            await refreshStatus();
-            // Se vuelve a pintar tras unos segundos solo si el usuario pulsa Actualizar (sin sondeo).
+            await probeStatus(p.id); render();
           } catch (e) { toast(errorMessage(e), 'err'); }
         } } }));
       }
@@ -74,11 +127,12 @@ async function viewCuentas(el, onChange) {
         card.appendChild(h('p', { class: 'note warn', text: 'No instalado.' + (url ? '' : hint ? ' ' + hint : '') }));
         if (url) card.appendChild(h('a', { class: 'btn', text: 'Ver instalación', attrs: { href: url, target: '_blank', rel: 'noopener noreferrer' } }));
       }
-      actions.appendChild(h('button', { class: 'btn ghost', text: 'Actualizar', on: { click: async () => { try { await refreshStatus(); render(); } catch (e) { toast(errorMessage(e), 'err'); } } } }));
+      actions.appendChild(h('button', { class: 'btn ghost', text: 'Comprobar', on: { click: () => reprobe(p.id) } }));
       card.appendChild(h('div', { class: 'row' }, h('h3', { class: 'grow', text: p.name }), h('span', { class: `badge ${a.tone}`, text: a.label })));
       card.appendChild(info);
       card.appendChild(actions);
       card.appendChild(slot);
+      if (DECLARATIONS[p.id]) card.appendChild(declarationSwitch(p.id, declared, render));
       el.appendChild(card);
     }
   };
@@ -88,12 +142,15 @@ async function viewCuentas(el, onChange) {
 const LABELS = { account: 'Cuenta', plan: 'Plan', hint: 'Indicación', reason: 'Motivo', detail: 'Detalle' };
 
 async function viewModelos(el) {
-  await refreshStatus();
+  await ensureStatuses();
   for (const p of PROVIDERS) {
     const card = h('div', { class: 'card glass' }, h('h3', { text: p.name }));
     el.appendChild(card);
-    let models;
-    try { models = await api.models(p.id); state.models[p.id] = models; } catch (e) { card.appendChild(h('p', { class: 'note err', text: errorMessage(e) })); continue; }
+    // Solo se listan los modelos de proveedores conectados (listarlos puede arrancar su programa).
+    const why = providerProblem(statusOf(p.id));
+    if (why) { card.appendChild(h('p', { class: 'note warn', text: `${why} (Configuración > Cuentas > Comprobar)` })); continue; }
+    const models = await loadModels(p.id);
+    if (state.modelErrors[p.id]) { card.appendChild(h('p', { class: 'note err', text: state.modelErrors[p.id] })); continue; }
     if (!models.length) card.appendChild(h('p', { class: 'note', text: 'Sin modelos disponibles.' }));
     for (const m of models) {
       const cb = h('input', { attrs: { type: 'checkbox', id: `au-${p.id}-${m.id}` } });
@@ -112,7 +169,7 @@ async function viewModelos(el) {
 }
 
 async function viewConsumo(el) {
-  await refreshStatus();
+  await ensureStatuses();
   for (const p of PROVIDERS) {
     const st = state.statuses.find((s) => s.provider === p.id);
     const card = h('div', { class: 'card glass' });
@@ -130,6 +187,11 @@ async function viewConsumo(el) {
     }
     if (q.resets_at) card.appendChild(h('div', { class: 'meta', text: `Se renueva: ${fmtDate(q.resets_at)}` }));
     if (q.exhausted) card.appendChild(h('p', { class: 'note err', text: 'Cuota agotada.' }));
+    if (isConnected(st)) {
+      card.appendChild(h('button', { class: 'btn ghost small', text: 'Actualizar cuota', on: { click: async () => {
+        try { st.quota = await api.refreshQuota(p.id); el.replaceChildren(); await viewConsumo(el); } catch (e) { toast(errorMessage(e), 'err'); }
+      } } }));
+    } else card.appendChild(h('p', { class: 'note', text: st.probed === false ? 'Sin comprobar. Usa «Comprobar» en Cuentas.' : 'Sin cuota disponible: proveedor no conectado.' }));
   }
 }
 

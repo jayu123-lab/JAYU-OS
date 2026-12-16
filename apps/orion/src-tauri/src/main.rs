@@ -52,6 +52,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // First thing, before any adapter exists: children then die with ORION.
+    if let Err(e) = orion_hub_core::procs::adopt_current_process_into_job() {
+        report_startup_failure(
+            Some(&dir),
+            &format!("no se pudo preparar el control de procesos de ORION: {e}"),
+        );
+        std::process::exit(1);
+    }
     let app_state = match AppState::open(dir.clone()) {
         Ok(state) => Arc::new(state),
         Err(message) => {
@@ -71,6 +79,9 @@ fn main() {
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::hub_status,
+            commands::hub_refresh_quota,
+            commands::get_declarations,
+            commands::set_declaration,
             commands::hub_connect,
             commands::hub_disconnect,
             commands::hub_models,

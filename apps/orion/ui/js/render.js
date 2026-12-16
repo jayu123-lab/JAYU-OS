@@ -86,8 +86,12 @@ export function openModal(title, body, actions, opts) {
   };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   const foot = h('div', { class: 'modal-foot' });
+  const buttons = [];
   for (const a of actions || []) {
-    foot.appendChild(h('button', { class: `btn ${a.primary ? 'primary' : ''} ${a.danger ? 'danger' : ''}`, text: a.label, on: { click: () => { if (a.onClick) a.onClick(close); else close(); } } }));
+    const btn = h('button', { class: `btn ${a.primary ? 'primary' : ''} ${a.danger ? 'danger' : ''}`, text: a.label, on: { click: () => { if (btn.disabled) return; if (a.onClick) a.onClick(close); else close(); } } });
+    btn.disabled = !!a.disabled;
+    buttons.push(btn);
+    foot.appendChild(btn);
   }
   const modal = h('div', { class: `modal glass ${opts && opts.wide ? 'wide' : ''}`, attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': title } },
     h('div', { class: 'modal-head' }, h('h2', { text: title }), h('button', { class: 'icon-btn', text: '✕', attrs: { 'aria-label': 'Cerrar' }, on: { click: close } })),
@@ -97,9 +101,9 @@ export function openModal(title, body, actions, opts) {
   overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
   document.addEventListener('keydown', onKey);
   root.appendChild(overlay);
-  const first = modal.querySelector('button.primary, select, input, textarea, button');
+  const first = modal.querySelector('button.primary:not(:disabled), select, input, textarea, button');
   if (first) first.focus();
-  return { close, modal };
+  return { close, modal, buttons };
 }
 
 export function option(value, label, disabled, selected) {

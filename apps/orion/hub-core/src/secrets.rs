@@ -18,15 +18,23 @@ pub enum SecretError {
     Corrupt,
     #[error("este sistema no tiene almacén de secretos protegido")]
     Unsupported,
+    #[error("falta la clave de la memoria; no se crea otra para no perder el historial")]
+    MissingMemoryKey,
 }
 
+/// `get*` distinguish "no existe" (`Ok(None)`) from "no se pudo leer o
+/// descifrar" (`Err`): un error nunca debe tratarse como ausencia.
 pub trait SecretStore: Send + Sync {
-    fn get(&self, provider: ProviderId, key: &str) -> Option<Vec<u8>>;
+    fn get(&self, provider: ProviderId, key: &str) -> Result<Option<Vec<u8>>, SecretError>;
     fn set(&self, provider: ProviderId, key: &str, value: &[u8]) -> Result<(), SecretError>;
     fn delete(&self, provider: ProviderId, key: &str) -> Result<(), SecretError>;
     /// ORION's own scope (not a provider), e.g. the memory encryption key.
-    fn get_orion(&self, key: &str) -> Option<Vec<u8>>;
+    fn get_orion(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError>;
     fn set_orion(&self, key: &str, value: &[u8]) -> Result<(), SecretError>;
+    /// Creates the secret only if it does not exist (never overwrites, safe
+    /// against two processes racing). `Ok(true)` if created, `Ok(false)` if
+    /// it already existed.
+    fn create_orion(&self, key: &str, value: &[u8]) -> Result<bool, SecretError>;
 }
 
 /// The scope name used for paths and entropy.
@@ -63,17 +71,17 @@ impl MemoryStore {
         Ok(())
     }
 
-    fn fetch(&self, scope: &str, key: &str) -> Option<Vec<u8>> {
-        self.items
-            .lock()
-            .ok()?
-            .get(&(scope.to_owned(), key.to_owned()))
-            .cloned()
+    fn fetch(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        if !valid_key(key) {
+            return Err(SecretError::InvalidKey);
+        }
+        let items = self.items.lock().map_err(|_| SecretError::Corrupt)?;
+        Ok(items.get(&(scope.to_owned(), key.to_owned())).cloned())
     }
 }
 
 impl SecretStore for MemoryStore {
-    fn get(&self, provider: ProviderId, key: &str) -> Option<Vec<u8>> {
+    fn get(&self, provider: ProviderId, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
         self.fetch(provider.as_str(), key)
     }
     fn set(&self, provider: ProviderId, key: &str, value: &[u8]) -> Result<(), SecretError> {
@@ -85,11 +93,24 @@ impl SecretStore for MemoryStore {
         }
         Ok(())
     }
-    fn get_orion(&self, key: &str) -> Option<Vec<u8>> {
+    fn get_orion(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
         self.fetch(ORION_SCOPE, key)
     }
     fn set_orion(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
         self.put(ORION_SCOPE, key, value)
+    }
+    fn create_orion(&self, key: &str, value: &[u8]) -> Result<bool, SecretError> {
+        if !valid_key(key) {
+            return Err(SecretError::InvalidKey);
+        }
+        let mut items = self.items.lock().map_err(|_| SecretError::Corrupt)?;
+        match items.entry((ORION_SCOPE.to_owned(), key.to_owned())) {
+            std::collections::hash_map::Entry::Occupied(_) => Ok(false),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(value.to_vec());
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -152,15 +173,41 @@ mod dpapi {
             fs::rename(&tmp, &path).map_err(|e| SecretError::Store(e.kind().to_string()))
         }
 
-        fn fetch(&self, scope: &str, key: &str) -> Option<Vec<u8>> {
-            let path = self.path(scope, key).ok()?;
-            let sealed = fs::read(path).ok()?;
-            unprotect(&sealed, &Self::entropy(scope)).ok()
+        /// `Ok(None)` only when the file does not exist; any other read
+        /// problem or a failed decryption is an error, never "absent".
+        fn fetch(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+            let path = self.path(scope, key)?;
+            let sealed = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(SecretError::Store(e.kind().to_string())),
+            };
+            unprotect(&sealed, &Self::entropy(scope)).map(Some)
+        }
+
+        /// Writes to a unique temporary file and hard-links it to the final
+        /// name: the link fails if the secret already exists, so nothing is
+        /// ever overwritten and a half-written file is never visible.
+        fn create(&self, scope: &str, key: &str, value: &[u8]) -> Result<bool, SecretError> {
+            let path = self.path(scope, key)?;
+            let sealed = protect(value, &Self::entropy(scope))?;
+            let dir = path.parent().ok_or(SecretError::InvalidKey)?;
+            fs::create_dir_all(dir).map_err(|e| SecretError::Store(e.kind().to_string()))?;
+            let nonce: u64 = rand::random();
+            let tmp = dir.join(format!("{key}.{}.{nonce:x}.new", std::process::id()));
+            fs::write(&tmp, sealed).map_err(|e| SecretError::Store(e.kind().to_string()))?;
+            let linked = fs::hard_link(&tmp, &path);
+            let _ = fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(SecretError::Store(e.kind().to_string())),
+            }
         }
     }
 
     impl SecretStore for DpapiStore {
-        fn get(&self, provider: ProviderId, key: &str) -> Option<Vec<u8>> {
+        fn get(&self, provider: ProviderId, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
             self.fetch(provider.as_str(), key)
         }
         fn set(&self, provider: ProviderId, key: &str, value: &[u8]) -> Result<(), SecretError> {
@@ -174,11 +221,14 @@ mod dpapi {
                 Err(e) => Err(SecretError::Store(e.kind().to_string())),
             }
         }
-        fn get_orion(&self, key: &str) -> Option<Vec<u8>> {
+        fn get_orion(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
             self.fetch(ORION_SCOPE, key)
         }
         fn set_orion(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
             self.put(ORION_SCOPE, key, value)
+        }
+        fn create_orion(&self, key: &str, value: &[u8]) -> Result<bool, SecretError> {
+            self.create(ORION_SCOPE, key, value)
         }
     }
 

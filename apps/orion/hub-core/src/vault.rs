@@ -2,6 +2,8 @@
 //! this computer: 32 random bytes created once and kept through the
 //! `SecretStore` (DPAPI on Windows) under ORION's own scope.
 
+use std::path::Path;
+
 use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
     aead::{Aead, KeyInit},
@@ -27,20 +29,36 @@ impl VaultCipher {
         }
     }
 
-    /// Loads the memory key from the store, creating it the first time. A
-    /// stored key of the wrong size is an error, never silently replaced
-    /// (that would orphan the existing database).
-    pub fn from_store(store: &dyn SecretStore) -> Result<Self, SecretError> {
-        let key: [u8; 32] = match store.get_orion(KEY_NAME) {
-            Some(bytes) => bytes.try_into().map_err(|_| SecretError::Corrupt)?,
+    /// Loads the memory key from the store. A new key is created ONLY when it
+    /// does not exist AND the database does not exist yet. Any read or
+    /// decryption error is returned as is (never answered with a fresh key),
+    /// and a missing key next to an existing database is an error: a new key
+    /// would orphan the whole history.
+    pub fn from_store(store: &dyn SecretStore, database_exists: bool) -> Result<Self, SecretError> {
+        let key = match store.get_orion(KEY_NAME)? {
+            Some(bytes) => bytes,
+            None if database_exists => return Err(SecretError::MissingMemoryKey),
             None => {
                 let mut fresh = [0u8; 32];
                 OsRng.fill_bytes(&mut fresh);
-                store.set_orion(KEY_NAME, &fresh)?;
-                fresh
+                if store.create_orion(KEY_NAME, &fresh)? {
+                    fresh.to_vec()
+                } else {
+                    // Another process created it first: use that one.
+                    store
+                        .get_orion(KEY_NAME)?
+                        .ok_or(SecretError::MissingMemoryKey)?
+                }
             }
         };
+        let key: [u8; 32] = key.try_into().map_err(|_| SecretError::Corrupt)?;
         Ok(Self::from_key(key))
+    }
+
+    /// Same as `from_store`, deciding "database exists" from its path. Call
+    /// it BEFORE opening the database (opening creates the file).
+    pub fn for_database(store: &dyn SecretStore, database: &Path) -> Result<Self, SecretError> {
+        Self::from_store(store, database.exists())
     }
 }
 

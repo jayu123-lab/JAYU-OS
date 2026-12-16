@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::provider::{
@@ -40,6 +40,10 @@ pub enum Scenario {
     Fail,
     /// Really panics inside `send` (the orchestrator must survive it).
     Panic,
+    /// Sends one delta; once cancelled it takes this long to acknowledge.
+    SlowAck(Duration),
+    /// Sends one delta and ignores cancellation until `shutdown()` is called.
+    Stubborn,
 }
 
 impl Scenario {
@@ -75,6 +79,11 @@ pub struct MockProvider {
     quota_exhausted: AtomicBool,
     delay: Mutex<Duration>,
     gauge: Mutex<Option<Arc<Gauge>>>,
+    in_flight: AtomicUsize,
+    shutdowns: AtomicUsize,
+    shutdown_signal: Notify,
+    usage_override: Mutex<Option<(u64, u64)>>,
+    resets_at: Mutex<Option<String>>,
 }
 
 impl MockProvider {
@@ -102,6 +111,11 @@ impl MockProvider {
             quota_exhausted: AtomicBool::new(false),
             delay: Mutex::new(Duration::ZERO),
             gauge: Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+            shutdowns: AtomicUsize::new(0),
+            shutdown_signal: Notify::new(),
+            usage_override: Mutex::new(None),
+            resets_at: Mutex::new(None),
         }
     }
 
@@ -132,6 +146,28 @@ impl MockProvider {
     /// Makes `quota()` report the quota as already spent.
     pub fn set_quota_exhausted(&self, exhausted: bool) {
         self.quota_exhausted.store(exhausted, Ordering::SeqCst);
+    }
+
+    /// Makes the `Ok` scenario report this (input, output) usage.
+    pub fn set_reported_usage(&self, input: u64, output: u64) {
+        *self.usage_override.lock().unwrap() = Some((input, output));
+    }
+
+    /// The `resets_at` that `quota()` reports.
+    pub fn set_resets_at(&self, resets_at: Option<&str>) {
+        *self.resets_at.lock().unwrap() = resets_at.map(str::to_owned);
+    }
+
+    /// Calls to `send` that have not returned yet.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// How many times `shutdown()` was called.
+    #[must_use]
+    pub fn shutdowns(&self) -> usize {
+        self.shutdowns.load(Ordering::SeqCst)
     }
 
     #[must_use]
@@ -186,7 +222,7 @@ impl ProviderAdapter for MockProvider {
             source: UsageSource::Unknown,
             summary: "MOCK: sin datos".into(),
             used_percent: None,
-            resets_at: None,
+            resets_at: self.resets_at.lock().unwrap().clone(),
             exhausted: self.quota_exhausted.load(Ordering::SeqCst),
         }
     }
@@ -205,14 +241,19 @@ impl ProviderAdapter for MockProvider {
             let now = g.current.fetch_add(1, Ordering::SeqCst) + 1;
             g.max.fetch_max(now, Ordering::SeqCst);
         }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         let result = self.run(model, events, cancel).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         if let Some(g) = &gauge {
             g.current.fetch_sub(1, Ordering::SeqCst);
         }
         result
     }
 
-    async fn shutdown(&self) {}
+    async fn shutdown(&self) {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        self.shutdown_signal.notify_waiters();
+    }
 }
 
 impl MockProvider {
@@ -238,9 +279,14 @@ impl MockProvider {
                     }
                     let _ = events.send(StreamEvent::Delta { text: chunk }).await;
                 }
+                let (input, output) = self
+                    .usage_override
+                    .lock()
+                    .unwrap()
+                    .unwrap_or((10, u64::try_from(text.chars().count()).unwrap_or(0) / 4 + 1));
                 let usage = Usage {
-                    input_tokens: Some(10),
-                    output_tokens: Some(u64::try_from(text.chars().count()).unwrap_or(0) / 4 + 1),
+                    input_tokens: Some(input),
+                    output_tokens: Some(output),
                     source: UsageSource::Official,
                 };
                 let _ = events.send(StreamEvent::Usage(usage.clone())).await;
@@ -282,6 +328,27 @@ impl MockProvider {
                 "MOCK: fallo interno simulado".into(),
             )),
             Scenario::Panic => panic!("MOCK: pánico simulado"),
+            Scenario::SlowAck(ack) => {
+                let _ = events
+                    .send(StreamEvent::Delta {
+                        text: "parcial".into(),
+                    })
+                    .await;
+                cancel.cancelled().await;
+                tokio::time::sleep(ack).await;
+                Err(ProviderError::Cancelled)
+            }
+            Scenario::Stubborn => {
+                let _ = events
+                    .send(StreamEvent::Delta {
+                        text: "parcial".into(),
+                    })
+                    .await;
+                cancel.cancelled().await;
+                // Ignores the cancellation; only a shutdown ends it.
+                self.shutdown_signal.notified().await;
+                Err(ProviderError::Cancelled)
+            }
         }
     }
 }

@@ -1,9 +1,10 @@
 import { api, backendAvailable, onHubEvent, appWindow } from './api.js';
-import { state, PROVIDERS, MODES, providerName, authInfo, isConnected, statusOf, modelDisabledReason, pickDefaultModel, errorMessage, quotaLabel } from './state.js';
+import { state, PROVIDERS, MODES, providerName, statusBadge, isConnected, statusOf, modelDisabledReason, pickDefaultModel, errorMessage, quotaLabel, seatProblem, initialSelection, mergeStatuses } from './state.js';
 import { h, clear, messageNode, toast, openModal, option, buildFormatted } from './render.js';
 import { initSphere, sphereEvent } from './sphere.js';
 import { openSettings } from './settings.js';
 import { askCouncil, createCouncilView, renderSynthesis } from './council.js';
+import { loadModels, ensureModels } from './models.js';
 
 const $ = (id) => document.getElementById(id);
 let live = null; // { bubble, body, text, council }
@@ -21,7 +22,8 @@ async function init() {
   await onHubEvent(onHubEvt);
   await guard(async () => {
     state.limits = await api.getLimits();
-    await refreshStatus();
+    // Sin sondeo: no se lanza codex/opencode/agy hasta que el usuario pulse «Comprobar».
+    await refreshStatus(false);
     state.projects = await api.listProjects();
     if (state.projects.length) await selectProject(state.projects[0].id);
   });
@@ -46,12 +48,18 @@ function bindStatic() {
   const modeSel = $('mode-select');
   for (const m of MODES) modeSel.appendChild(option(m.id, m.name));
   modeSel.addEventListener('change', () => { state.mode = modeSel.value; renderMessages(); });
-  $('provider-select').addEventListener('change', async (e) => { state.provider = e.target.value; await loadModels(state.provider); state.model = pickDefaultModel(state.models[state.provider]); renderTop(); });
+  // Elegir proveedor o modelo es siempre una acción expresa del usuario; ORION nunca lo cambia solo.
+  $('provider-select').addEventListener('change', (e) => guard(async () => {
+    state.provider = e.target.value;
+    state.model = pickDefaultModel(await ensureModels(state.provider));
+    renderTop();
+  }));
   $('model-select').addEventListener('change', (e) => { state.model = e.target.value; renderTop(); });
+  $('probe-all').addEventListener('click', () => guard(async () => { await probe(); renderTop(); }));
   $('project-select').addEventListener('change', (e) => guard(async () => { await selectProject(e.target.value); renderAll(); }));
   $('project-new').addEventListener('click', newProject);
   $('conv-new').addEventListener('click', () => guard(newConversation));
-  $('open-settings').addEventListener('click', () => openSettings(async () => { await guard(refreshStatus); renderTop(); }));
+  $('open-settings').addEventListener('click', () => openSettings(() => { renderTop(); }));
   $('toggle-context').addEventListener('click', () => {
     const l = $('layout'); const collapsed = l.classList.toggle('ctx-collapsed');
     $('toggle-context').setAttribute('aria-expanded', String(!collapsed));
@@ -68,19 +76,24 @@ function bindStatic() {
 }
 
 // ---------- Datos ----------
-async function refreshStatus() {
-  state.statuses = await api.hubStatus();
-  if (!state.provider || !isConnected(statusOf(state.provider))) {
-    const first = PROVIDERS.find((p) => isConnected(statusOf(p.id)));
-    state.provider = first ? first.id : (state.provider || PROVIDERS[0].id);
-  }
-  await loadModels(state.provider);
-  const cur = (state.models[state.provider] || []).find((m) => m.id === state.model);
-  if (!cur || modelDisabledReason(cur)) state.model = pickDefaultModel(state.models[state.provider]);
+// probe=false: lee el estado sin lanzar nada. probe=true: consulta a todos o solo a `provider`.
+async function refreshStatus(probeNow, provider) {
+  const r = await api.hubStatus(!!probeNow, provider);
+  state.statuses = provider ? mergeStatuses(state.statuses, r) : r;
+  for (const p of provider ? [provider] : PROVIDERS.map((x) => x.id)) await loadModels(p); // solo si está conectado
+  // Primera elección solo si aún no hay ninguna; después, nunca se sustituye.
+  const first = initialSelection(state.statuses, state.models, { provider: state.provider });
+  if (first) { state.provider = first.provider; state.model = first.model; }
 }
 
-async function loadModels(p) {
-  try { state.models[p] = await api.models(p); } catch (e) { state.models[p] = []; toast(errorMessage(e), 'err'); }
+async function probe(provider) {
+  if (state.probing) return;
+  state.probing = true; renderProbe();
+  try { await refreshStatus(true, provider); } finally { state.probing = false; renderProbe(); }
+}
+
+function renderProbe() {
+  const b = $('probe-all'); b.disabled = state.probing; b.textContent = state.probing ? 'Comprobando…' : 'Comprobar';
 }
 
 async function selectProject(id) {
@@ -135,23 +148,33 @@ function renderSidebar() {
 function renderTop() {
   $('mode-select').value = state.mode;
   const ps = $('provider-select'); clear(ps);
+  const known = PROVIDERS.some((p) => p.id === state.provider);
+  if (!known) ps.appendChild(option('', 'Elige un proveedor', true, true));
   for (const p of PROVIDERS) {
-    const st = statusOf(p.id); const a = authInfo(st && st.auth && st.auth.state);
-    ps.appendChild(option(p.id, `${p.name} · ${st ? a.label : 'sin datos'}`, !isConnected(st), p.id === state.provider));
+    const st = statusOf(p.id); const a = statusBadge(st);
+    const ok = isConnected(st); const chosen = p.id === state.provider;
+    // El elegido se queda aunque deje de estar disponible; solo se marca.
+    const o = option(p.id, `${p.name} · ${chosen && !ok ? 'no disponible (' + a.label.toLowerCase() + ')' : a.label}`, !ok && !chosen, chosen);
+    if (!ok) o.classList.add('unavailable');
+    ps.appendChild(o);
   }
-  ps.value = state.provider || '';
-  const st = statusOf(state.provider); const a = authInfo(st && st.auth && st.auth.state);
+  ps.value = known ? state.provider : '';
+  const st = statusOf(state.provider); const a = statusBadge(st);
   const dot = $('provider-dot'); dot.className = `dot ${st ? a.tone : 'off'}`;
   dot.title = st ? `${a.label}${st.detail ? ' — ' + st.detail : ''}${st.quota ? ' — ' + quotaLabel(st.quota) + ': ' + st.quota.summary : ''}` : 'Sin datos del backend';
   const ms = $('model-select'); clear(ms);
   const models = state.models[state.provider] || [];
-  if (!models.length) ms.appendChild(option('', 'Sin modelos', true, true));
+  const listed = models.some((m) => m.id === state.model);
+  if (state.model && !listed) ms.appendChild(option(state.model, `${state.model} (no disponible)`, true, true));
+  else if (!models.length) ms.appendChild(option('', 'Sin modelos', true, true));
   for (const m of models) {
     const why = modelDisabledReason(m);
-    ms.appendChild(option(m.id, why ? `${m.display_name || m.id} (${why})` : (m.display_name || m.id), !!why, m.id === state.model));
+    ms.appendChild(option(m.id, why ? `${m.display_name || m.id} (${why})` : (m.display_name || m.id), !!why && m.id !== state.model, m.id === state.model));
   }
   if (state.model) ms.value = state.model;
   $('active-provider').textContent = state.mode === 'council' ? 'Consejo' : `${providerName(state.provider)} · ${state.model || '—'}`;
+  renderProbe();
+  renderComposer();
 }
 
 function renderMessages() {
@@ -191,11 +214,20 @@ function renderContext() {
     : 'No se envía contexto previo: cada proveedor solo recibe tu mensaje actual.';
 }
 
+// Motivo por el que ahora no se puede enviar, o null. El Consejo elige su gente en su propio cuadro.
+function sendProblem() {
+  if (state.mode === 'council') return null;
+  return seatProblem(state.provider, state.model, state.statuses, state.models, state.modelErrors);
+}
+
 function renderComposer() {
   const b = $('send'); const busy = !!state.active;
   b.textContent = busy ? 'Cancelar' : 'Enviar';
   b.classList.toggle('danger', busy);
   b.classList.toggle('primary', !busy);
+  const why = busy ? null : sendProblem();
+  b.disabled = !!why;
+  const note = $('send-reason'); note.hidden = !why; note.textContent = why || '';
   $('input').disabled = false;
 }
 
@@ -205,13 +237,15 @@ async function send() {
   if (!text || state.active) return;
   if (!state.backend) { toast('Backend no disponible.', 'err'); return; }
   if (!state.conversation) { toast('Elige o crea una conversación.', 'err'); return; }
-  const payload = { conversation: state.conversation.id, text, mode: state.mode };
+  // La revisión cruzada se pide con el botón de cada respuesta; escribir en ese modo es un envío individual.
+  const payload = { conversation: state.conversation.id, text, mode: state.mode === 'council' ? 'council' : 'individual' };
   if (state.mode === 'council') {
     const cfg = await askCouncil();
     if (!cfg) return;
     payload.council = cfg;
   } else {
-    if (!state.provider || !state.model) { toast('Elige un proveedor y un modelo autorizado.', 'err'); return; }
+    const why = sendProblem();
+    if (why) { toast(why, 'err'); return; }
     payload.provider = state.provider; payload.model = state.model;
   }
   await dispatch(payload, text);
@@ -219,7 +253,10 @@ async function send() {
 
 async function dispatch(payload, userText) {
   $('input').value = '';
-  state.active = { requestId: null, mode: payload.mode, members: new Set((payload.council ? payload.council.members : []).map((m) => m.provider)) };
+  const used = new Set();
+  if (payload.council) { for (const m of payload.council.members) used.add(m.provider); used.add(payload.council.synthesizer.provider); }
+  else { if (payload.provider) used.add(payload.provider); if (payload.reviewer) used.add(payload.reviewer.provider); }
+  state.active = { requestId: null, mode: payload.mode, members: new Set((payload.council ? payload.council.members : []).map((m) => m.provider)), used };
   const box = $('messages');
   if (userText) box.appendChild(messageNode({ role: 'user', content: userText }, providerName));
   startLive(payload);
@@ -259,25 +296,36 @@ async function cancel() {
 function askReview(m) {
   const sel = h('select', { attrs: { 'aria-label': 'Revisor' } });
   const msel = h('select', { attrs: { 'aria-label': 'Modelo revisor' } });
+  const reason = h('p', { class: 'note warn' });
+  let ui = null;
+  const check = () => {
+    const why = state.active ? 'Hay una petición en curso.' : seatProblem(sel.value, msel.value, state.statuses, state.models, state.modelErrors);
+    reason.textContent = why || ''; reason.hidden = !why;
+    if (ui) ui.buttons[1].disabled = !!why;
+  };
   const fill = async () => {
     clear(msel);
-    if (!state.models[sel.value]) { try { state.models[sel.value] = await api.models(sel.value); } catch (_) { state.models[sel.value] = []; } }
-    for (const x of state.models[sel.value]) { const why = modelDisabledReason(x); msel.appendChild(option(x.id, why ? `${x.display_name || x.id} (${why})` : (x.display_name || x.id), !!why)); }
+    if (sel.value) await ensureModels(sel.value);
+    for (const x of state.models[sel.value] || []) { const why = modelDisabledReason(x); msel.appendChild(option(x.id, why ? `${x.display_name || x.id} (${why})` : (x.display_name || x.id), !!why)); }
     msel.value = pickDefaultModel(state.models[sel.value]) || '';
+    check();
   };
-  for (const p of PROVIDERS) sel.appendChild(option(p.id, p.name, !isConnected(statusOf(p.id))));
-  sel.value = (PROVIDERS.find((p) => isConnected(statusOf(p.id))) || {}).id || '';
-  sel.addEventListener('change', fill); fill();
-  openModal('Pedir revisión', h('div', {},
+  for (const p of PROVIDERS) { const ok = isConnected(statusOf(p.id)); sel.appendChild(option(p.id, ok ? p.name : `${p.name} (no disponible)`, !ok)); }
+  // Valor inicial del cuadro: el proveedor actual si está disponible, si no el primero conectado.
+  const start = isConnected(statusOf(state.provider)) ? state.provider : (PROVIDERS.find((p) => isConnected(statusOf(p.id))) || {}).id;
+  sel.value = start || '';
+  sel.addEventListener('change', fill); msel.addEventListener('change', check);
+  ui = openModal('Pedir revisión', h('div', {},
     h('p', { class: 'note', text: `Se enviará esta respuesta (${providerName(m.provider)} · ${m.model || '?'}) al revisor elegido. Solo ocurre si lo pides.` }),
-    h('label', { text: 'Revisor' }), sel, h('label', { text: 'Modelo' }), msel), [
+    h('label', { text: 'Revisor' }), sel, h('label', { text: 'Modelo' }), msel, reason), [
     { label: 'Cancelar' },
-    { label: 'Pedir revisión', primary: true, onClick: (close) => {
-      if (state.active || !sel.value || !msel.value) return;
+    { label: 'Pedir revisión', primary: true, disabled: true, onClick: (close) => {
+      if (state.active || seatProblem(sel.value, msel.value, state.statuses, state.models, state.modelErrors)) return;
       close();
       dispatch({ conversation: state.conversation.id, text: 'Revisa la respuesta indicada.', mode: 'cross_review', provider: m.provider, model: m.model, messageId: m.id, reviewer: { provider: sel.value, model: msel.value } }, '');
     } },
   ]);
+  fill();
 }
 
 // ---------- Eventos del backend ----------
@@ -323,12 +371,15 @@ function onHubEvt(ev) {
 function keepBottom() { const b = $('messages'); b.scrollTop = b.scrollHeight; }
 
 async function finishRequest(failed) {
+  const used = state.active && state.active.used ? [...state.active.used] : [];
   state.active = null; live = null; renderComposer();
   const c = state.conversation;
   if (c) { try { state.messages = await api.getMessages(c.id); } catch (e) { toast(errorMessage(e), 'err'); } }
   renderMessages();
+  renderTop();
   if (!failed) sphereEvent('done');
-  guard(async () => { await refreshStatus(); renderTop(); });
+  // Tras terminar, se consulta SOLO a los proveedores usados (no a todos).
+  guard(async () => { for (const p of used) await refreshStatus(true, p); renderTop(); });
 }
 
 init();

@@ -3,11 +3,17 @@
 //! Rules enforced here, in code:
 //! - Individual: one provider chosen by the user.
 //! - Cross-review: only when the user asks for it for one concrete answer.
-//! - Council: only with explicit authorization, at most 3 providers, at most
-//!   2 at a time, one single round, plus one synthesis call to the provider
-//!   the user picked. No model talks to another model beyond that.
+//! - Council: only with explicit authorization, at most 3 distinct providers
+//!   counting members AND synthesizer, at most 2 at a time, one single round,
+//!   plus one synthesis call to the provider the user picked. No model talks
+//!   to another model beyond that. A member out of quota stops the Council.
 //! - There is no code that switches provider or account by itself: a blocked,
 //!   failed or out-of-quota call stops and reports.
+//! - Every delivery goes through one pipeline: take a slot, prepare (context
+//!   and checks), final gate (consent and authorization re-read, pace, loop
+//!   detection, token reservation) with no `await` before the adapter is
+//!   called, send, and always settle the token budget. A slot is only freed
+//!   when the adapter really returned (or was shut down).
 //! - Cancelled or incomplete answers are NOT saved: a cut-off text must not
 //!   pollute the context of later requests (the UI already showed it live).
 
@@ -16,7 +22,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -24,7 +30,7 @@ use std::{
 use futures_util::FutureExt;
 use norbanner_orion::{Error as MemoryError, Memory, Origin, Verdict};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -32,14 +38,17 @@ use crate::{
     cost::{CostGuard, UserAuthorizations},
     personality::{ChatMode, Personality, provider_display},
     provider::{
-        ChatMessage, ChatRequest, ProviderAdapter, ProviderError, ProviderId, StreamEvent, Usage,
-        UsageSource,
+        ChatMessage, ChatRequest, ModelInfo, ProviderAdapter, ProviderError, ProviderId, QuotaInfo,
+        StreamEvent, Usage, UsageSource,
     },
     redact::redact,
 };
 
 pub const COUNCIL_NOTICE: &str = "El consenso entre modelos no garantiza la verdad.";
-const CANCEL_GRACE: Duration = Duration::from_millis(300);
+/// After a cancel, how long the adapter gets to acknowledge it on its own.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
+/// After `adapter.shutdown()`, how long until the call is dropped for good.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Limits {
@@ -245,18 +254,43 @@ pub struct CouncilResult {
     pub notice: &'static str,
 }
 
+/// Everything the final gate and the send need, built after taking a slot.
 struct Prepared {
     request_id: u64,
+    conversation: i64,
     provider: ProviderId,
     adapter: Arc<dyn ProviderAdapter>,
+    info: ModelInfo,
     request: ChatRequest,
     notice: Option<String>,
+    /// History was put in `request.context` (consent was there at build time).
+    shared: bool,
+    require_consent: bool,
+    fingerprint: String,
+}
+
+/// Tokens reserved in the daily budget for one call; always settled.
+struct Reservation {
+    day: String,
+    reserved: i64,
+    /// When the pace limiter was charged, to undo it if the call is refused.
+    paced_at: Option<Instant>,
 }
 
 struct Raw {
     model: String,
     text: String,
     usage: Usage,
+}
+
+/// What to send, to whom. One per delivery.
+struct Job<'a> {
+    conversation: i64,
+    seat: &'a Seat,
+    mode: ChatMode,
+    content: String,
+    loop_key: String,
+    require_consent: bool,
 }
 
 pub struct Orchestrator {
@@ -269,17 +303,29 @@ pub struct Orchestrator {
     sink: Mutex<Option<mpsc::Sender<HubEvent>>>,
     recent_calls: Mutex<VecDeque<Instant>>,
     next_request: AtomicU64,
+    /// Execution slots shared by every call (chat, review, Council,
+    /// synthesis). A slot is held until the adapter really returned.
+    slots: Arc<Semaphore>,
 }
 
 fn estimate_tokens(chars: usize) -> u64 {
     (u64::try_from(chars).unwrap_or(u64::MAX) / 4).max(1)
 }
 
-/// UTC date as YYYY-MM-DD, for the daily token budget.
-fn today_utc() -> String {
-    let secs = SystemTime::now()
+fn to_i64(tokens: u64) -> i64 {
+    i64::try_from(tokens).unwrap_or(i64::MAX)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+/// UTC date as YYYY-MM-DD, for the daily token budget.
+#[must_use]
+pub fn today_utc() -> String {
+    let secs = now_secs();
     let z = secs / 86_400 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -292,15 +338,99 @@ fn today_utc() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Wraps text from another model so a provider treats it as data.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `resets_at` as Unix seconds. Accepts RFC 3339 (`2026-12-16T10:00:00Z`,
+/// with fraction or `+01:00` offset) and plain Unix seconds or milliseconds.
+#[must_use]
+pub fn parse_reset(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() || !text.is_ascii() {
+        return None;
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        let n: i64 = text.parse().ok()?;
+        return Some(if n > 100_000_000_000 { n / 1000 } else { n });
+    }
+    let b = text.as_bytes();
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let part = text.get(from..to)?;
+        if part.bytes().all(|c| c.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &text[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &fraction[digits..];
+    }
+    let offset = match rest.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = rest[1..3].parse::<i64>().ok()?;
+            let minutes = rest[4..6].parse::<i64>().ok()?;
+            let total = hours * 3600 + minutes * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// A quota reported as exhausted blocks the call, unless its renewal time is
+/// known and already passed (a cached "exhausted" must not block forever).
+fn quota_blocks(quota: &QuotaInfo) -> bool {
+    if !quota.exhausted {
+        return false;
+    }
+    !quota
+        .resets_at
+        .as_deref()
+        .and_then(parse_reset)
+        .is_some_and(|at| now_secs() >= at)
+}
+
+fn is_quota_error(error: &HubError) -> bool {
+    matches!(error, HubError::Provider(ProviderError::QuotaExhausted(_)))
+}
+
+/// Wraps text from another model so a provider treats it as data. Every `<`
+/// of the content is escaped, so it cannot open or close any tag.
 fn data_block(provider: ProviderId, model: &str, text: &str) -> String {
-    // The closing tag inside the text must not be able to end the block.
-    let safe = text.replace("</data", "<\\/data");
+    let safe = text.replace('<', "&lt;");
+    let model = model.replace(['"', '<', '>', '\n', '\r'], "'");
     format!(
-        "<data origin=\"other-model\" provider=\"{}\" model=\"{}\">\n{}\n</data>",
+        "<data origin=\"other-model\" provider=\"{}\" model=\"{model}\">\n{safe}\n</data>",
         provider.as_str(),
-        model.replace('"', "'"),
-        safe
     )
 }
 
@@ -332,12 +462,14 @@ impl Orchestrator {
         limits: Limits,
         authorizations: UserAuthorizations,
     ) -> Self {
+        let limits = limits.normalized();
         Self {
             adapters,
             memory,
             guard,
             personality,
-            limits: limits.normalized(),
+            slots: Arc::new(Semaphore::new(limits.max_concurrency)),
+            limits,
             authorizations: Mutex::new(authorizations),
             sink: Mutex::new(None),
             recent_calls: Mutex::new(VecDeque::new()),
@@ -348,6 +480,21 @@ impl Orchestrator {
     #[must_use]
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Slots in use right now. A slot is freed only when the adapter really
+    /// returned (or was shut down), never merely because the user cancelled.
+    #[must_use]
+    pub fn busy(&self) -> usize {
+        self.limits
+            .max_concurrency
+            .saturating_sub(self.slots.available_permits())
+    }
+
+    /// True while any call still holds a slot.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.busy() > 0
     }
 
     pub fn set_authorizations(&self, authorizations: UserAuthorizations) {
@@ -361,6 +508,12 @@ impl Orchestrator {
         if let Ok(mut guard) = self.sink.lock() {
             *guard = sink;
         }
+    }
+
+    /// A fresh quota reading, for the UI's "update" button. The adapter must
+    /// answer from the provider, not from a cache. Needs no generation.
+    pub async fn refresh_quota(&self, provider: ProviderId) -> Result<QuotaInfo, HubError> {
+        Ok(self.adapter(provider)?.quota().await)
     }
 
     fn mem<T>(&self, f: impl FnOnce(&Memory) -> Result<T, MemoryError>) -> Result<T, HubError> {
@@ -379,15 +532,19 @@ impl Orchestrator {
             .ok_or_else(|| HubError::UnknownProvider(provider.as_str().to_owned()))
     }
 
-    async fn emit(&self, request_id: u64, provider: ProviderId, model: &str, kind: HubEventKind) {
-        let sink = self.sink.lock().ok().and_then(|g| g.clone());
-        let Some(sink) = sink else { return };
-        let event = HubEvent {
+    fn event(request_id: u64, provider: ProviderId, model: &str, kind: HubEventKind) -> HubEvent {
+        HubEvent {
             request_id,
             provider: provider.as_str().to_owned(),
             model: model.to_owned(),
             kind,
-        };
+        }
+    }
+
+    async fn emit(&self, request_id: u64, provider: ProviderId, model: &str, kind: HubEventKind) {
+        let sink = self.sink.lock().ok().and_then(|g| g.clone());
+        let Some(sink) = sink else { return };
+        let event = Self::event(request_id, provider, model, kind);
         if matches!(event.kind, HubEventKind::Delta { .. }) {
             let _ = sink.try_send(event);
         } else {
@@ -395,7 +552,17 @@ impl Orchestrator {
         }
     }
 
-    fn rate_limit(&self) -> Result<(), HubError> {
+    /// Like `emit` but never waits: used between the final gate and the send,
+    /// where nothing may be awaited.
+    fn emit_now(&self, request_id: u64, provider: ProviderId, model: &str, kind: HubEventKind) {
+        let sink = self.sink.lock().ok().and_then(|g| g.clone());
+        if let Some(sink) = sink {
+            let _ = sink.try_send(Self::event(request_id, provider, model, kind));
+        }
+    }
+
+    /// Charges the pace limiter. Returns the instant to undo it with.
+    fn rate_limit(&self) -> Result<Instant, HubError> {
         let mut calls = self
             .recent_calls
             .lock()
@@ -411,101 +578,235 @@ impl Orchestrator {
             return Err(HubError::RateLimited);
         }
         calls.push_back(now);
-        Ok(())
+        Ok(now)
     }
 
-    /// Every check that must pass before anything is sent. Nothing is stored
-    /// and nothing leaves the computer here.
-    async fn prepare(
-        &self,
-        conversation: i64,
-        seat: &Seat,
-        mode: ChatMode,
-        content: String,
-        loop_key: &str,
-        require_consent: bool,
-    ) -> Result<Prepared, HubError> {
-        let provider = seat.provider;
-        let adapter = self.adapter(provider)?;
-        let models = adapter.models().await?;
-        let info = models.iter().find(|m| m.id == seat.model).ok_or_else(|| {
-            HubError::Provider(ProviderError::CostBlocked(format!(
-                "el modelo {} no figura en la lista del proveedor",
-                seat.model
-            )))
-        })?;
+    fn undo_rate_limit(&self, at: Instant) {
+        if let Ok(mut calls) = self.recent_calls.lock()
+            && let Some(position) = calls.iter().position(|t| *t == at)
+        {
+            calls.remove(position);
+        }
+    }
+
+    /// Waits for a slot; cancelling while waiting gives up without sending.
+    async fn acquire(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit, HubError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(HubError::Cancelled),
+            permit = Arc::clone(&self.slots).acquire_owned() => {
+                permit.map_err(|_| HubError::Cancelled)
+            }
+        }
+    }
+
+    /// Cost and authorization, read NOW (not a copy taken earlier).
+    fn check_cost(&self, provider: ProviderId, info: &ModelInfo) -> Result<(), HubError> {
         let auth = self
             .authorizations
             .lock()
             .map_err(|_| HubError::Memory("autorizaciones bloqueadas".into()))?
             .clone();
         self.guard.check(provider, info, &auth)?;
+        Ok(())
+    }
+
+    /// Builds the request after a slot was taken. Nothing is stored, paced or
+    /// reserved here and nothing leaves the computer.
+    async fn prepare(&self, job: &Job<'_>) -> Result<Prepared, HubError> {
+        let seat = job.seat;
+        let provider = seat.provider;
+        let adapter = self.adapter(provider)?;
+        let models = adapter.models().await?;
+        let info = models
+            .into_iter()
+            .find(|m| m.id == seat.model)
+            .ok_or_else(|| {
+                HubError::Provider(ProviderError::CostBlocked(format!(
+                    "el modelo {} no figura en la lista del proveedor",
+                    seat.model
+                )))
+            })?;
+        self.check_cost(provider, &info)?;
 
         let quota = adapter.quota().await;
-        if quota.exhausted {
+        if quota_blocks(&quota) {
             return Err(HubError::Provider(ProviderError::QuotaExhausted(redact(
                 &quota.summary,
             ))));
         }
-        let day = today_utc();
-        if let Some(left) = self.mem(|m| m.remaining_tokens(provider, &day))?
-            && left <= 0
-        {
-            return Err(HubError::Provider(ProviderError::QuotaExhausted(
-                "presupuesto diario local agotado".into(),
-            )));
-        }
-        self.rate_limit()?;
-        let fingerprint = format!(
-            "{}|{}|{}|{}",
-            provider.as_str(),
-            seat.model,
-            conversation,
-            loop_key
-        );
-        self.mem(|m| {
-            m.register_call(
-                provider,
-                &fingerprint,
-                self.limits.loop_threshold,
-                self.limits.loop_window_secs,
-            )
-        })?;
 
         let ContextBuild {
             context,
             shared,
             notice,
         } = self.mem(|m| {
-            consent::build_context(m, conversation, provider, self.limits.max_context_chars)
+            consent::build_context(m, job.conversation, provider, self.limits.max_context_chars)
         })?;
-        if require_consent && !shared {
+        if job.require_consent && !shared {
             return Err(HubError::ConsentRequired);
         }
+        // Instructions and memory travel in separate fields on purpose: the
+        // adapters must never merge `context` into system instructions.
         let request = ChatRequest {
             model: seat.model.clone(),
-            instructions: self.personality.instructions(provider, &seat.model, mode),
+            instructions: self
+                .personality
+                .instructions(provider, &seat.model, job.mode),
             context,
             messages: vec![ChatMessage {
                 role: "user".into(),
-                content,
+                content: job.content.clone(),
             }],
             max_output_tokens: Some(self.limits.max_output_tokens),
         };
+        let fingerprint = format!(
+            "{}|{}|{}|{}",
+            provider.as_str(),
+            seat.model,
+            job.conversation,
+            job.loop_key
+        );
         Ok(Prepared {
             request_id: self.next_request.fetch_add(1, Ordering::SeqCst),
+            conversation: job.conversation,
             provider,
             adapter,
+            info,
             request,
             notice,
+            shared,
+            require_consent: job.require_consent,
+            fingerprint,
         })
     }
 
-    /// Sends one prepared request and streams events. Does not touch the
-    /// stored conversation (callers do), but does charge the token budget.
-    async fn execute(
+    fn input_chars(request: &ChatRequest) -> usize {
+        request.instructions.chars().count()
+            + request.context.chars().count()
+            + request
+                .messages
+                .iter()
+                .map(|m| m.content.chars().count())
+                .sum::<usize>()
+    }
+
+    /// The final gate. No `await`: whatever it checks is still true when the
+    /// adapter gets the request. Consent and authorization are read again,
+    /// then the token reservation, pace and loop detection happen, and ONLY
+    /// here (a refused call leaves no trace in the call log or the pace).
+    fn admit(
         &self,
         prepared: &Prepared,
+        cancel: &CancellationToken,
+    ) -> Result<Reservation, HubError> {
+        if cancel.is_cancelled() {
+            return Err(HubError::Cancelled);
+        }
+        let provider = prepared.provider;
+        self.check_cost(provider, &prepared.info)?;
+        if prepared.shared || prepared.require_consent {
+            let still = self.mem(|m| {
+                consent::build_context(
+                    m,
+                    prepared.conversation,
+                    provider,
+                    self.limits.max_context_chars,
+                )
+            })?;
+            if !still.shared {
+                return Err(HubError::ConsentRequired);
+            }
+        }
+
+        let day = today_utc();
+        let wanted = u64::from(self.limits.max_output_tokens)
+            + estimate_tokens(Self::input_chars(&prepared.request));
+        let reserved = to_i64(wanted);
+        if !self.mem(|m| m.reserve_tokens(provider, &day, reserved))? {
+            return Err(HubError::Provider(ProviderError::QuotaExhausted(
+                "presupuesto diario local agotado".into(),
+            )));
+        }
+        let mut reservation = Reservation {
+            day,
+            reserved,
+            paced_at: None,
+        };
+        match self.rate_limit() {
+            Ok(at) => reservation.paced_at = Some(at),
+            Err(error) => {
+                self.release(provider, &reservation);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.mem(|m| {
+            m.register_call(
+                provider,
+                &prepared.fingerprint,
+                self.limits.loop_threshold,
+                self.limits.loop_window_secs,
+            )
+        }) {
+            self.release(provider, &reservation);
+            return Err(error);
+        }
+        Ok(reservation)
+    }
+
+    /// Gives back a reservation of a call that was refused before sending.
+    fn release(&self, provider: ProviderId, reservation: &Reservation) {
+        if let Some(at) = reservation.paced_at {
+            self.undo_rate_limit(at);
+        }
+        self.settle(provider, reservation, 0);
+    }
+
+    /// Replaces the reservation by what was really (or conservatively) used.
+    /// If even that fails the failure is written to the error log: the
+    /// reserved amount then stays counted, which errs on the safe side.
+    fn settle(&self, provider: ProviderId, reservation: &Reservation, actual: i64) {
+        let settled =
+            self.mem(|m| m.settle_tokens(provider, &reservation.day, reservation.reserved, actual));
+        if let Err(error) = settled {
+            let message = redact(&format!(
+                "no se pudo conciliar el presupuesto de tokens: {error}"
+            ));
+            let _ = self.mem(|m| m.log_error(Some(provider), &message, None));
+        }
+    }
+
+    /// Tokens to charge for a call that did not complete.
+    fn failure_tokens(
+        error: &ProviderError,
+        reservation: &Reservation,
+        input_chars: usize,
+        streamed_chars: usize,
+    ) -> i64 {
+        let partial = to_i64(estimate_tokens(input_chars) + estimate_tokens(streamed_chars));
+        match error {
+            ProviderError::NotInstalled(_)
+            | ProviderError::NotConnected
+            | ProviderError::AuthFailed(_)
+            | ProviderError::AuthExpired
+            | ProviderError::Offline
+            | ProviderError::CostBlocked(_)
+            | ProviderError::Blocked(_)
+                if streamed_chars == 0 =>
+            {
+                0
+            }
+            ProviderError::Protocol(_) => reservation.reserved,
+            _ => partial.min(reservation.reserved),
+        }
+    }
+
+    /// Sends one admitted request and streams events. Does not touch the
+    /// stored conversation (callers do). Always settles the token budget.
+    async fn run(
+        &self,
+        prepared: &Prepared,
+        reservation: Reservation,
         cancel: &CancellationToken,
     ) -> Result<Raw, HubError> {
         let Prepared {
@@ -517,26 +818,19 @@ impl Orchestrator {
         } = prepared;
         let (id, provider) = (*request_id, *provider);
         let model = request.model.clone();
-        self.emit(id, provider, &model, HubEventKind::Started).await;
-        if cancel.is_cancelled() {
-            self.emit(id, provider, &model, HubEventKind::Cancelled)
-                .await;
-            return Err(HubError::Cancelled);
-        }
-        let input_chars = request.instructions.chars().count()
-            + request.context.chars().count()
-            + request
-                .messages
-                .iter()
-                .map(|m| m.content.chars().count())
-                .sum::<usize>();
+        let input_chars = Self::input_chars(request);
+        let streamed_chars = Arc::new(AtomicUsize::new(0));
 
+        // No await from the final gate to the adapter's first poll.
+        self.emit_now(id, provider, &model, HubEventKind::Started);
         let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
+        let counter = Arc::clone(&streamed_chars);
         let forward = async {
             let mut usage = None;
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::Delta { text } => {
+                        counter.fetch_add(text.chars().count(), Ordering::SeqCst);
                         self.emit(id, provider, &model, HubEventKind::Delta { text })
                             .await;
                     }
@@ -552,19 +846,25 @@ impl Orchestrator {
         tokio::pin!(work);
         let finished = tokio::select! {
             r = &mut work => Some(r),
-            () = cancel.cancelled() => tokio::time::timeout(CANCEL_GRACE, &mut work).await.ok(),
+            () = cancel.cancelled() => self.wait_after_cancel(adapter.as_ref(), &mut work).await,
         };
+        let streamed = streamed_chars.load(Ordering::SeqCst);
+        // The adapter never returned, even after `shutdown()`.
+        let abandoned = finished.is_none();
+
         let result = match finished {
-            None => Err(ProviderError::Cancelled),
+            None => Err(ProviderError::Protocol(
+                "el adaptador no respondió a la cancelación; se detuvo su servidor".into(),
+            )),
             Some(Err(_panic)) => Err(ProviderError::Protocol(
                 "el adaptador falló internamente".into(),
             )),
-            Some(Ok((outcome, streamed))) => outcome.map(|o| (o, streamed)),
+            Some(Ok((outcome, forwarded))) => outcome.map(|o| (o, forwarded)),
         };
 
         match result {
-            Ok((outcome, streamed)) => {
-                let usage = match outcome.usage.or(streamed) {
+            Ok((outcome, forwarded)) => {
+                let usage = match outcome.usage.or(forwarded) {
                     Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => u,
                     _ => Usage {
                         input_tokens: Some(estimate_tokens(input_chars)),
@@ -572,11 +872,11 @@ impl Orchestrator {
                         source: UsageSource::LocalEstimate,
                     },
                 };
-                let tokens = usage.input_tokens.unwrap_or(0) + usage.output_tokens.unwrap_or(0);
-                let day = today_utc();
-                let _ = self.mem(|m| {
-                    m.charge_tokens(provider, &day, i64::try_from(tokens).unwrap_or(i64::MAX))
-                });
+                let tokens = usage
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.output_tokens.unwrap_or(0));
+                self.settle(provider, &reservation, to_i64(tokens));
                 self.emit(
                     id,
                     provider,
@@ -600,12 +900,23 @@ impl Orchestrator {
                     usage,
                 })
             }
-            Err(ProviderError::Cancelled) => {
-                self.emit(id, provider, &model, HubEventKind::Cancelled)
-                    .await;
-                Err(HubError::Cancelled)
-            }
             Err(error) => {
+                let actual = if abandoned {
+                    reservation.reserved
+                } else {
+                    Self::failure_tokens(&error, &reservation, input_chars, streamed)
+                };
+                self.settle(provider, &reservation, actual);
+                if abandoned {
+                    self.emit(id, provider, &model, HubEventKind::Cancelled)
+                        .await;
+                    return Err(HubError::Cancelled);
+                }
+                if error == ProviderError::Cancelled {
+                    self.emit(id, provider, &model, HubEventKind::Cancelled)
+                        .await;
+                    return Err(HubError::Cancelled);
+                }
                 let message = redact(&error.to_string());
                 let _ = self.mem(|m| m.log_error(Some(provider), &message, None));
                 self.emit(id, provider, &model, HubEventKind::Error { message })
@@ -613,6 +924,22 @@ impl Orchestrator {
                 Err(HubError::Provider(error))
             }
         }
+    }
+
+    /// The user cancelled: give the adapter time to stop by itself; if it
+    /// does not, shut it down (this kills its server) and wait a little
+    /// more. `None` means it never returned. The caller keeps the slot until
+    /// this function is done, so a stuck call still counts as busy.
+    async fn wait_after_cancel<T>(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        work: &mut (impl std::future::Future<Output = T> + Unpin),
+    ) -> Option<T> {
+        if let Ok(done) = tokio::time::timeout(CANCEL_WAIT, &mut *work).await {
+            return Some(done);
+        }
+        adapter.shutdown().await;
+        tokio::time::timeout(SHUTDOWN_WAIT, &mut *work).await.ok()
     }
 
     fn store_answer(
@@ -649,6 +976,42 @@ impl Orchestrator {
         })
     }
 
+    fn store_user_message(&self, conversation: i64, text: &str) -> Result<(), HubError> {
+        self.mem(|m| m.add_message(conversation, "user", Origin::User, None, None, text))
+            .map(|_| ())
+    }
+
+    /// The one pipeline: slot, prepare, final gate, `before_send`, send.
+    /// `before_send` runs after the gate and before the send (no await), and
+    /// if it fails the reservation is given back. With `stop_on_quota`, a
+    /// quota error cancels `cancel` BEFORE the slot is freed, so nobody
+    /// waiting for the slot can start.
+    async fn dispatch(
+        &self,
+        job: Job<'_>,
+        cancel: &CancellationToken,
+        stop_on_quota: bool,
+        before_send: impl FnOnce() -> Result<(), HubError>,
+    ) -> Result<(Prepared, Raw), HubError> {
+        let permit = self.acquire(cancel).await?;
+        let outcome = async {
+            let prepared = self.prepare(&job).await?;
+            let reservation = self.admit(&prepared, cancel)?;
+            if let Err(error) = before_send() {
+                self.release(prepared.provider, &reservation);
+                return Err(error);
+            }
+            let raw = self.run(&prepared, reservation, cancel).await?;
+            Ok((prepared, raw))
+        }
+        .await;
+        if stop_on_quota && outcome.as_ref().is_err_and(is_quota_error) {
+            cancel.cancel();
+        }
+        drop(permit);
+        outcome
+    }
+
     /// Individual mode: one provider, chosen by the user.
     pub async fn chat(
         &self,
@@ -659,27 +1022,19 @@ impl Orchestrator {
             provider: input.provider,
             model: input.model.clone(),
         };
-        let prepared = self
-            .prepare(
-                input.conversation,
-                &seat,
-                ChatMode::Individual,
-                input.message.clone(),
-                &input.message,
-                false,
-            )
+        let job = Job {
+            conversation: input.conversation,
+            seat: &seat,
+            mode: ChatMode::Individual,
+            content: input.message.clone(),
+            loop_key: input.message.clone(),
+            require_consent: false,
+        };
+        let (prepared, raw) = self
+            .dispatch(job, &cancel, false, || {
+                self.store_user_message(input.conversation, &input.message)
+            })
             .await?;
-        self.mem(|m| {
-            m.add_message(
-                input.conversation,
-                "user",
-                Origin::User,
-                None,
-                None,
-                &input.message,
-            )
-        })?;
-        let raw = self.execute(&prepared, &cancel).await?;
         self.store_answer(
             input.conversation,
             Origin::Assistant,
@@ -713,17 +1068,15 @@ impl Orchestrator {
              VEREDICTO: ACUERDO, VEREDICTO: DESACUERDO o VEREDICTO: NO CLARO.",
             data_block(author, &author_model, &target.content)
         );
-        let prepared = self
-            .prepare(
-                input.conversation,
-                &input.reviewer,
-                ChatMode::CrossReview,
-                content,
-                &format!("review:{}:{question}", input.message_id),
-                true,
-            )
-            .await?;
-        let raw = self.execute(&prepared, &cancel).await?;
+        let job = Job {
+            conversation: input.conversation,
+            seat: &input.reviewer,
+            mode: ChatMode::CrossReview,
+            content,
+            loop_key: format!("review:{}:{question}", input.message_id),
+            require_consent: true,
+        };
+        let (prepared, raw) = self.dispatch(job, &cancel, false, || Ok(())).await?;
         let verdict = parse_verdict(&raw.text);
         let notes: String = raw.text.chars().take(2000).collect();
         let answer = self.store_answer(
@@ -741,8 +1094,12 @@ impl Orchestrator {
         })
     }
 
-    /// Council: one round, at most 3 providers, at most 2 at a time, then one
-    /// synthesis call. A failing member does not affect the others.
+    /// Council: one round, at most 3 distinct providers counting the
+    /// synthesizer, at most 2 at a time, then one synthesis call. A failing
+    /// member does not affect the others, except for an exhausted quota,
+    /// which stops the whole Council (pending members are cancelled, no
+    /// synthesis, the quota error is returned; answers already complete stay
+    /// saved in the conversation).
     pub async fn council(
         &self,
         input: CouncilInput,
@@ -765,53 +1122,48 @@ impl Orchestrator {
                 return Err(HubError::InvalidCouncil("proveedor repetido".into()));
             }
         }
-
-        let mut prepared: Vec<(Seat, Result<Prepared, HubError>)> = Vec::new();
-        for seat in &input.members {
-            let result = self
-                .prepare(
-                    input.conversation,
-                    seat,
-                    ChatMode::Council,
-                    input.message.clone(),
-                    &format!("council:{}", input.message),
-                    false,
-                )
-                .await;
-            prepared.push((seat.clone(), result));
+        let mut distinct: Vec<ProviderId> = input.members.iter().map(|s| s.provider).collect();
+        if !distinct.contains(&input.synthesizer.provider) {
+            distinct.push(input.synthesizer.provider);
         }
-        if prepared.iter().any(|(_, p)| p.is_ok()) {
-            self.mem(|m| {
-                m.add_message(
-                    input.conversation,
-                    "user",
-                    Origin::User,
-                    None,
-                    None,
-                    &input.message,
-                )
-            })?;
+        if distinct.len() > self.limits.max_providers_council {
+            return Err(HubError::InvalidCouncil(format!(
+                "entre miembros y sintetizador, como mucho {} proveedores distintos",
+                self.limits.max_providers_council
+            )));
         }
 
-        let semaphore = Arc::new(Semaphore::new(self.limits.max_concurrency));
-        let runs = prepared.into_iter().map(|(seat, prep)| {
-            let semaphore = Arc::clone(&semaphore);
-            let cancel = cancel.clone();
+        // `stop` ends the whole Council: the user's cancel, or a quota error.
+        let stop = cancel.child_token();
+        let delivered = AtomicUsize::new(0);
+        let conversation = input.conversation;
+        let loop_key = format!("council:{}", input.message);
+        let runs = input.members.iter().map(|seat| {
+            let (stop, delivered) = (&stop, &delivered);
+            let job = Job {
+                conversation,
+                seat,
+                mode: ChatMode::Council,
+                content: input.message.clone(),
+                loop_key: loop_key.clone(),
+                require_consent: false,
+            };
             async move {
-                let outcome = match prep {
-                    Err(e) => Err(e),
-                    Ok(prep) => match semaphore.acquire().await {
-                        Err(_) => Err(HubError::Cancelled),
-                        Ok(_permit) => self.execute(&prep, &cancel).await.map(|raw| (prep, raw)),
-                    },
-                };
-                (seat, outcome)
+                self.dispatch(job, stop, true, || {
+                    delivered.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
             }
         });
         let finished = futures_util::future::join_all(runs).await;
 
+        // The question is stored once, and only if something was sent.
+        if delivered.load(Ordering::SeqCst) > 0 {
+            self.store_user_message(input.conversation, &input.message)?;
+        }
         let mut members = Vec::new();
-        for (seat, outcome) in finished {
+        for (seat, outcome) in input.members.iter().zip(finished) {
             let outcome = outcome.and_then(|(prep, raw)| {
                 self.store_answer(
                     input.conversation,
@@ -823,9 +1175,16 @@ impl Orchestrator {
             });
             members.push(MemberResult {
                 provider: seat.provider,
-                model: seat.model,
+                model: seat.model.clone(),
                 outcome,
             });
+        }
+        if let Some(error) = members
+            .iter()
+            .filter_map(|m| m.outcome.as_ref().err())
+            .find(|e| is_quota_error(e))
+        {
+            return Err(error.clone());
         }
 
         let answered: Vec<&Answer> = members
@@ -849,27 +1208,24 @@ impl Orchestrator {
             input.message,
             blocks.join("\n")
         );
-        let synthesis = async {
-            let prep = self
-                .prepare(
-                    input.conversation,
-                    &input.synthesizer,
-                    ChatMode::Synthesis,
-                    content.clone(),
-                    &format!("synthesis:{content}"),
-                    true,
-                )
-                .await?;
-            let raw = self.execute(&prep, &cancel).await?;
-            self.store_answer(
+        let job = Job {
+            conversation: input.conversation,
+            seat: &input.synthesizer,
+            mode: ChatMode::Synthesis,
+            loop_key: format!("synthesis:{content}"),
+            content,
+            require_consent: true,
+        };
+        let synthesis = match self.dispatch(job, &cancel, false, || Ok(())).await {
+            Ok((prep, raw)) => self.store_answer(
                 input.conversation,
                 Origin::Assistant,
                 prep.provider,
                 raw,
                 prep.notice,
-            )
-        }
-        .await;
+            ),
+            Err(error) => Err(error),
+        };
         Ok(CouncilResult {
             members,
             synthesis: Some(synthesis),

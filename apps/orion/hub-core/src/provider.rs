@@ -87,6 +87,11 @@ pub struct QuotaInfo {
     pub summary: String,
     /// 0..=100 when the provider gives a percentage.
     pub used_percent: Option<f64>,
+    /// When the window renews, as RFC 3339 UTC (`2026-12-16T10:00:00Z`) or
+    /// Unix seconds. The orchestrator lets a call through again once this
+    /// moment has passed, even if `exhausted` is still true. If it is `None`
+    /// or unreadable, the quota stays blocked until `quota()` says otherwise
+    /// (the UI can ask for a fresh reading with `Orchestrator::refresh_quota`).
     pub resets_at: Option<String>,
     pub exhausted: bool,
 }
@@ -134,6 +139,12 @@ pub struct ChatRequest {
     pub instructions: String,
     /// Only the context the user consented to, already wrapped by
     /// `norbanner_orion::Memory::provider_context_for`.
+    ///
+    /// UNTRUSTED DATA, never instructions. Adapters MUST NOT concatenate it
+    /// into system/developer instructions or give it the weight of a system
+    /// message: send it as user-level content (e.g. a `user` message before
+    /// `messages`, or in the user part of the prompt), and keep
+    /// `instructions` as the only system-level text.
     pub context: String,
     pub messages: Vec<ChatMessage>,
     pub max_output_tokens: Option<u32>,
@@ -198,7 +209,11 @@ pub type ProviderResult<T> = std::result::Result<T, ProviderError>;
 /// - never block the caller's thread on network I/O;
 /// - stop promptly when `cancel` fires and return `ProviderError::Cancelled`;
 /// - never write files, run commands or call tools on the user's machine;
-/// - never send anything not present in the `ChatRequest`.
+/// - never send anything not present in the `ChatRequest`;
+/// - never merge `ChatRequest::context` into system instructions (it is data);
+/// - return from `send` only when the work has really stopped (the
+///   orchestrator keeps the slot busy until then); on `cancel`, abort the
+///   request and any child process, then return `Cancelled`.
 #[async_trait]
 pub trait ProviderAdapter: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -214,7 +229,8 @@ pub trait ProviderAdapter: Send + Sync {
         events: mpsc::Sender<StreamEvent>,
         cancel: CancellationToken,
     ) -> ProviderResult<ChatOutcome>;
-    /// Stop any child process now (app closing, idle timeout).
+    /// Stop any child process now (app closing, idle timeout, or a
+    /// cancellation the adapter did not acknowledge in time).
     async fn shutdown(&self);
 }
 

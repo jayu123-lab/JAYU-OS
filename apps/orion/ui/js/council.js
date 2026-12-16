@@ -1,80 +1,100 @@
 // Consejo ORION: modal de confirmación y vista de resultado.
 import { h, openModal, option, buildFormatted, clear } from './render.js';
-import { state, PROVIDERS, providerName, isConnected, statusOf, modelDisabledReason, pickDefaultModel, splitCouncilSections } from './state.js';
-import { api } from './api.js';
+import { state, PROVIDERS, providerName, isConnected, statusOf, modelDisabledReason, pickDefaultModel, splitCouncilSections, providerProblem, councilProblem } from './state.js';
+import { ensureModels } from './models.js';
 
 export const COUNCIL_WARNING = 'El consenso no garantiza la verdad.';
 
-async function modelsFor(p) {
-  if (!state.models[p]) state.models[p] = await api.models(p);
-  return state.models[p];
-}
-
-function fillModels(select, models, keep) {
+function fillModels(select, models) {
   clear(select);
   for (const m of models) {
     const why = modelDisabledReason(m);
     select.appendChild(option(m.id, why ? `${m.display_name || m.id} (${why})` : (m.display_name || m.id), !!why, false));
   }
-  select.value = keep && [...select.options].some((o) => o.value === keep && !o.disabled) ? keep : (pickDefaultModel(models) || '');
+  // Valor inicial del cuadro (no sustituye ninguna elección previa del usuario).
+  select.value = pickDefaultModel(models) || '';
 }
 
 // Pide confirmación y devuelve la config del consejo, o null si se cancela.
+// Los proveedores no disponibles se ven marcados y no se pueden elegir; el botón
+// de confirmar queda desactivado con el motivo hasta que la selección sea válida.
 export function askCouncil() {
   return new Promise(async (resolve) => {
     const lim = state.limits || {};
     const maxP = Math.min(3, lim.max_providers_council || 3);
-    const connected = PROVIDERS.filter((p) => isConnected(statusOf(p.id)));
     const rows = [];
     const list = h('div', { class: 'council-members' });
     const synth = { p: h('select', {}), m: h('select', {}) };
+    const reason = h('p', { class: 'note warn' });
+    let ui = null;
     let done = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
 
-    for (const p of connected) {
-      let models = [];
-      try { models = await modelsFor(p.id); } catch (_) { models = []; }
+    const config = () => ({
+      members: rows.filter((r) => r.cb.checked).map((r) => ({ provider: r.id, model: r.sel.value })),
+      synthesizer: { provider: synth.p.value, model: synth.m.value },
+    });
+    const check = () => {
+      const c = config();
+      const why = state.active ? 'Hay una petición en curso.' : councilProblem(c.members, c.synthesizer, maxP, state.statuses, state.models, state.modelErrors);
+      reason.textContent = why || ''; reason.hidden = !why;
+      if (ui) ui.buttons[1].disabled = !!why;
+    };
+
+    for (const p of PROVIDERS) {
+      const ok = isConnected(statusOf(p.id));
+      const models = ok ? await ensureModels(p.id) : [];
       const cb = h('input', { attrs: { type: 'checkbox', id: `cm-${p.id}` } });
       const sel = h('select', {});
       fillModels(sel, models);
-      cb.disabled = !pickDefaultModel(models);
+      cb.disabled = !ok || !pickDefaultModel(models);
+      const why = providerProblem(statusOf(p.id)) || state.modelErrors[p.id] || '';
       rows.push({ id: p.id, cb, sel });
-      list.appendChild(h('label', { class: 'row', attrs: { for: `cm-${p.id}` } }, cb, h('span', { class: 'grow', text: p.name }), sel));
+      list.appendChild(h('label', { class: 'row', attrs: { for: `cm-${p.id}`, title: why } }, cb, h('span', { class: 'grow', text: ok ? p.name : `${p.name} (no disponible)` }), sel));
+      cb.addEventListener('change', () => { enforce(); check(); });
+      sel.addEventListener('change', check);
+      synth.p.appendChild(option(p.id, ok ? p.name : `${p.name} (no disponible)`, !ok));
     }
-    for (const p of connected) synth.p.appendChild(option(p.id, p.name));
+    const first = PROVIDERS.find((p) => isConnected(statusOf(p.id)));
+    synth.p.value = first ? first.id : '';
     const syncSynth = async () => {
-      if (!synth.p.value) return;
-      fillModels(synth.m, await modelsFor(synth.p.value).catch(() => []));
+      if (!synth.p.value) { clear(synth.m); return; }
+      fillModels(synth.m, await ensureModels(synth.p.value));
     };
-    synth.p.addEventListener('change', syncSynth);
+    synth.p.addEventListener('change', async () => { await syncSynth(); check(); });
+    synth.m.addEventListener('change', check);
     await syncSynth();
 
     const enforce = () => {
       const n = rows.filter((r) => r.cb.checked).length;
-      for (const r of rows) if (!r.cb.checked) r.cb.disabled = n >= maxP || !r.sel.value;
+      for (const r of rows) {
+        if (r.cb.checked) continue;
+        const ok = isConnected(statusOf(r.id)) && !!r.sel.value;
+        r.cb.disabled = n >= maxP || !ok;
+      }
     };
-    for (const r of rows) r.cb.addEventListener('change', enforce);
 
     const body = h('div', {},
       h('p', { class: 'note', text: 'El Consejo envía tu mensaje (y el contexto que hayas permitido) a varios proveedores a la vez y genera una síntesis. Consume cuota de cada uno.' }),
-      h('p', { class: 'note', text: `Límites: hasta ${maxP} proveedores, ${lim.max_rounds ?? '?'} ronda(s), ${lim.max_output_tokens ?? '?'} tokens de salida por respuesta, ${lim.max_requests_per_minute ?? '?'} peticiones por minuto.` }),
-      connected.length ? null : h('p', { class: 'note err', text: 'No hay proveedores conectados.' }),
+      h('p', { class: 'note', text: `Límites: hasta ${maxP} proveedores distintos entre participantes y sintetizador, ${lim.max_rounds ?? '?'} ronda(s), ${lim.max_output_tokens ?? '?'} tokens de salida por respuesta, ${lim.max_requests_per_minute ?? '?'} peticiones por minuto.` }),
+      first ? null : h('p', { class: 'note err', text: 'No hay proveedores disponibles. Pulsa «Comprobar» en la barra superior.' }),
       h('h3', { text: `Participantes (máximo ${maxP})` }), list,
       h('h3', { text: 'Sintetizador' }), h('div', { class: 'row' }, synth.p, synth.m),
+      reason,
       h('p', { class: 'note', text: COUNCIL_WARNING }));
 
-    const ui = openModal('Consejo ORION', body, [
+    ui = openModal('Consejo ORION', body, [
       { label: 'Cancelar', onClick: (c) => { c(); } },
       {
-        label: 'Confirmar y consultar', primary: true, onClick: (c) => {
-          const members = rows.filter((r) => r.cb.checked && r.sel.value).map((r) => ({ provider: r.id, model: r.sel.value }));
-          if (!members.length || !synth.p.value || !synth.m.value) return;
-          finish({ members, synthesizer: { provider: synth.p.value, model: synth.m.value }, authorized: true });
+        label: 'Confirmar y consultar', primary: true, disabled: true, onClick: (c) => {
+          const cfg = config();
+          if (councilProblem(cfg.members, cfg.synthesizer, maxP, state.statuses, state.models, state.modelErrors)) return;
+          finish({ ...cfg, authorized: true });
           c();
         },
       },
     ], { onClose: () => finish(null) });
-    void ui;
+    check();
   });
 }
 

@@ -72,6 +72,14 @@ export function authInfo(state) {
   return { label: a[0], tone: a[1] };
 }
 
+// Etiqueta de un estado: distingue «sin comprobar» de un error real.
+export function statusBadge(status) {
+  const st = status && status.auth && status.auth.state;
+  if (!status) return { label: 'Sin datos', tone: 'off' };
+  if (st === 'unknown' && status.probed === false) return { label: 'Sin comprobar', tone: 'off' };
+  return authInfo(st);
+}
+
 export function isConnected(status) {
   return !!(status && status.auth && status.auth.state === 'connected');
 }
@@ -96,6 +104,84 @@ export function pickDefaultModel(models) {
   return d ? d.id : null;
 }
 
+// --- Selección de proveedor y modelo (#12) ---
+// Regla: ORION NUNCA cambia por su cuenta el proveedor ni el modelo elegidos.
+// Si dejan de estar disponibles se quedan elegidos, marcados "no disponible", y
+// Enviar se bloquea con el motivo hasta que el usuario elija otro expresamente.
+
+// Motivo por el que un proveedor no se puede usar ahora, o null si se puede.
+export function providerProblem(status) {
+  if (!status) return 'Sin datos del proveedor. Pulsa «Comprobar».';
+  const a = status.auth || {};
+  switch (a.state) {
+    case 'connected': return null;
+    case 'unknown': return a.reason || 'Sin comprobar. Pulsa «Comprobar» para consultar.';
+    case 'blocked': return a.reason ? `Bloqueado: ${a.reason}` : 'Bloqueado por el proveedor.';
+    case 'not_installed': return `No instalado${a.hint ? `: ${a.hint}` : '.'}`;
+    case 'not_connected': return 'Sin conectar. Conéctalo en Configuración > Cuentas.';
+    case 'expired': return 'Sesión caducada. Vuelve a conectar en Configuración > Cuentas.';
+    case 'pending': return 'Inicio de sesión pendiente.';
+    default: return 'Estado desconocido. Pulsa «Comprobar».';
+  }
+}
+
+// Motivo por el que (proveedor, modelo) no se puede usar, o null si se puede.
+// `modelsByProvider[p]` es la lista cargada (undefined = aún no cargada);
+// `modelErrors[p]` el motivo si cargarla falló (p. ej. el bloqueo del backend).
+export function seatProblem(provider, model, statuses, modelsByProvider, modelErrors) {
+  if (!provider) return 'Elige un proveedor.';
+  const why = providerProblem((statuses || []).find((s) => s.provider === provider));
+  if (why) return `${providerName(provider)} no disponible. ${why}`;
+  const list = modelsByProvider && modelsByProvider[provider];
+  if (modelErrors && modelErrors[provider]) return `${providerName(provider)}: ${modelErrors[provider]}`;
+  if (!model) return 'Elige un modelo.';
+  if (!list) return `Modelos de ${providerName(provider)} sin cargar. Pulsa «Comprobar».`;
+  const m = list.find((x) => x.id === model);
+  if (!m) return `El modelo ${model} ya no está disponible. Elige otro.`;
+  const why2 = modelDisabledReason(m);
+  if (!why2) return null;
+  const evidence = m.cost === 'unknown' && m.cost_evidence ? ` (${m.cost_evidence})` : '';
+  return `${m.display_name || m.id}: ${why2}${evidence}`;
+}
+
+// Primera elección (solo si el usuario aún no ha elegido nada): el primer
+// proveedor conectado y su modelo por defecto. No sustituye nada ya elegido.
+export function initialSelection(statuses, modelsByProvider, current) {
+  if (current && current.provider) return null;
+  for (const p of PROVIDERS) {
+    const st = (statuses || []).find((s) => s.provider === p.id);
+    if (!st || providerProblem(st)) continue;
+    const model = pickDefaultModel(modelsByProvider && modelsByProvider[p.id]);
+    if (model) return { provider: p.id, model };
+  }
+  return null;
+}
+
+// Motivo por el que no se puede lanzar el Consejo, o null. Participantes y
+// sintetizador: como mucho `max` proveedores distintos.
+export function councilProblem(members, synthesizer, max, statuses, modelsByProvider, modelErrors) {
+  if (!members || !members.length) return 'Elige al menos un participante.';
+  if (!synthesizer) return 'Elige el sintetizador.';
+  const providers = new Set([...members.map((m) => m.provider), synthesizer.provider]);
+  if (members.length !== new Set(members.map((m) => m.provider)).size) return 'Un proveedor no puede repetirse entre los participantes.';
+  if (providers.size > max) return `Como máximo ${max} proveedores distintos entre participantes y sintetizador.`;
+  for (const seat of [...members, synthesizer]) {
+    const why = seatProblem(seat.provider, seat.model, statuses, modelsByProvider, modelErrors);
+    if (why) return why;
+  }
+  return null;
+}
+
+// Fusiona una respuesta parcial de hub_status (un solo proveedor) con la última conocida.
+export function mergeStatuses(current, incoming) {
+  const out = [...(current || [])];
+  for (const item of incoming || []) {
+    const i = out.findIndex((s) => s.provider === item.provider);
+    if (i >= 0) out[i] = item; else out.push(item);
+  }
+  return out;
+}
+
 // --- Errores ---
 const ERRORS = {
   not_connected: 'El proveedor no está conectado. Conéctalo en Configuración > Cuentas.',
@@ -111,6 +197,9 @@ const ERRORS = {
   http: 'El proveedor ha devuelto un error HTTP.',
   cost_blocked: 'Bloqueado por coste: ORION solo usa modelos gratuitos o incluidos en tu plan y autorizados por ti.',
   protocol: 'Respuesta inesperada del proveedor (error de protocolo).',
+  invalid_council: 'El Consejo no es válido: usa como máximo 3 proveedores distintos entre participantes y sintetizador, sin repetir.',
+  busy: 'Hay una petición en curso. Espera a que termine o cancélala.',
+  missing_memory_key: 'Falta la clave de la memoria de ORION. No se ha borrado nada.',
   loop_detected: 'Petición repetida demasiadas veces: bloqueada para evitar bucles.',
   quota: 'Se ha agotado la cuota del proveedor.',
   rate_limited: 'Demasiadas peticiones. Espera un momento e inténtalo de nuevo.',
@@ -195,8 +284,10 @@ export function splitCouncilSections(text) {
 // --- Estado global ---
 export const state = {
   backend: false,
-  statuses: [],        // hub_status
+  statuses: [],        // última respuesta de hub_status (se mantiene en memoria)
   models: {},          // provider -> [models]
+  modelErrors: {},     // provider -> motivo si no se pudo cargar la lista (p. ej. bloqueo)
+  probing: false,      // hay una comprobación en curso
   projects: [],
   project: null,
   conversations: [],

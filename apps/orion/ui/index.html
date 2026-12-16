@@ -44,6 +44,7 @@
         <label>Modo <select id="mode-select"></select></label>
         <label>Proveedor <select id="provider-select"></select></label>
         <span id="provider-dot" class="dot off" title="Estado del proveedor"></span>
+        <button id="probe-all" class="btn ghost small" title="Consulta el estado de todos los proveedores (puede arrancar sus programas)">Comprobar</button>
         <label>Modelo <select id="model-select"></select></label>
         <span id="active-provider" class="chip"></span>
         <span class="grow"></span>
@@ -72,6 +73,7 @@
 
       <div id="messages" class="messages" aria-live="polite"></div>
 
+      <p id="send-reason" class="note warn send-reason" hidden></p>
       <form id="composer" class="composer glass" autocomplete="off">
         <textarea id="input" rows="2" placeholder="Escribe a ORION… (Enter envía, Shift+Enter salto de línea)" aria-label="Mensaje"></textarea>
         <button id="send" type="submit" class="btn primary">Enviar</button>

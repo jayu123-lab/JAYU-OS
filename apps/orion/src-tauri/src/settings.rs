@@ -19,6 +19,10 @@ pub struct Settings {
     /// The user says their Gemini plan is free (default: no).
     #[serde(default)]
     pub gemini_plan_declared_free: bool,
+    /// The user says their ChatGPT account has no purchased credits, so the
+    /// plan may be used (default: no). ORION cannot verify it.
+    #[serde(default)]
+    pub gpt_plan_only_confirmed: bool,
 }
 
 /// `JAYU_ORION_DATA_DIR` (tests) or `%LOCALAPPDATA%\JAYU-ORION`.
@@ -73,6 +77,20 @@ mod tests {
         let back = load(&dir);
         assert!(back.authorizations.is_allowed(ProviderId::OpenCode, "m-1"));
         assert!(!back.gemini_plan_declared_free);
+        assert!(!back.gpt_plan_only_confirmed);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod declaration_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_files_default_to_not_declared() {
+        let s: Settings = serde_json::from_str(r#"{"gemini_plan_declared_free":true}"#).unwrap();
+        assert!(s.gemini_plan_declared_free);
+        assert!(!s.gpt_plan_only_confirmed);
+        assert!(!Settings::default().gpt_plan_only_confirmed);
     }
 }

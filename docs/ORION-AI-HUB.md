@@ -1,91 +1,77 @@
-# ORION AI HUB — diseño de arquitectura (no implementado)
+# ORION AI HUB — arquitectura y estado
 
-Estado: **diseño**. No hay código de proveedores de IA en esta versión. Este documento fija las interfaces para que cada proveedor se añada como módulo sin reconstruir JAYU OS.
+Estado: **implementado en la rama `feature/orion-ai-hub`, con pruebas parciales**. Es una app independiente (`jayu-orion.exe`) en `apps/orion`. Guía de uso, datos y recuperación: [apps/orion/README.md](../apps/orion/README.md).
+
+Este documento **sustituye** a las propuestas anteriores (NVIDIA NIM, Ollama, Claude Code como proveedor, router automático con respaldo por cuota y manifiestos de proveedor). Todo eso queda **fuera de esta fase**.
 
 ## 1. Principios
 
-1. **Coste adicional cero por defecto.** Solo se usan cuotas gratuitas, suscripciones que el usuario ya tiene y modelos locales. Activar cualquier servicio de pago exige una autorización expresa en la interfaz, y queda registrado.
-2. **Mecanismos oficiales únicamente.** Nada de extraer cookies, tokens de sesión web ni credenciales de otras aplicaciones. Cuando un proveedor ofrece una CLI oficial (Claude Code, Codex CLI, OpenCode), JAYU la invoca como proceso externo con la sesión que el usuario ya inició en esa herramienta.
-3. **Personalidad, memoria y herramientas independientes del modelo.** El "cerebro" es intercambiable; ORION (prompt de personalidad, memoria, voz, permisos) vive fuera del proveedor.
-4. **Claves cifradas.** Las claves API se guardan con DPAPI (Credential Manager), nunca en JSON plano ni en el repositorio.
-5. **Sin pérdida de funcionalidad al cambiar de proveedor.** Si un proveedor no soporta visión o herramientas, el hub degrada la capacidad, no la sesión.
+1. **Coste adicional cero.** Solo se usan cuentas y planes que el usuario ya tiene. Lo de pago o de coste desconocido se bloquea. No hay cambio automático de modelo ni de proveedor.
+2. **Mecanismos oficiales únicamente.** Sin cookies, sin tokens de otras apps, sin endpoints privados. Se usan CLIs oficiales (Codex, OpenCode, `agy`) o el flujo oficial de OpenAI (GPT).
+3. **Personalidad y memoria independientes del modelo.** Viven en ORION, no en el proveedor.
+4. **Secretos con DPAPI.** Nunca en JSON plano ni en el repositorio.
+5. **Local primero.** Nada sale del equipo sin autorización del usuario para ese modelo y consentimiento para esa conversación y proveedor.
 
-## 2. Capas
+## 2. Arquitectura
 
 ```
-Panel (apps/settings)  ─┐
-                        ├─ ProviderRouter  (selección manual/automática, respaldo por cuota)
-ORION core (memoria,    │      │
-personalidad, permisos)─┘      ├─ ProviderAdapter (trait)  ← implementado por cada proveedor
-                               │     ├─ OpenAiCompatible  (NVIDIA NIM, Ollama, otros)
-                               │     ├─ GeminiApi         (nivel gratuito)
-                               │     ├─ CliProvider      (Claude Code, Codex CLI, OpenCode)
-                               │     └─ ...               (manifiesto, sin recompilar)
-                               └─ UsageLedger  (consumo, límites, disponibilidad por proveedor)
+UI (WebView2, sin innerHTML)
+   │  comandos Tauri (src-tauri)
+   ▼
+Orchestrator (hub-core)
+   ├─ CostGuard      → solo modelos gratis/del plan y autorizados
+   ├─ consent        → contexto solo con consentimiento
+   ├─ límites        → 20 pet/min, concurrencia 2, Consejo máx. 3 y 1 ronda
+   └─ redact         → secretos fuera de los registros
+   │
+   ├─ Codex     → codex app-server (CLI oficial)
+   ├─ OpenCode  → servidor local 127.0.0.1 con contraseña
+   ├─ GPT       → Sign in with ChatGPT (PKCE) + Responses API
+   └─ Gemini    → Antigravity `agy` (CLI)
+        │
+        └─ procesos hijos dentro de un Job Object (mueren al cerrar ORION)
+
+Memory (crates/norbanner-orion): SQLite local, campos sensibles cifrados
+(ChaCha20-Poly1305, clave protegida con DPAPI).
 ```
 
-## 3. Interfaz de proveedor
+Piezas:
 
-Cada adaptador declara, sin ejecutar nada:
+- `apps/orion/hub-core`: contrato de proveedor, coste, consentimiento, orquestador, secretos, cifrado, procesos y los cuatro adaptadores.
+- `apps/orion/src-tauri`: comandos, eventos y ajustes de la app.
+- `apps/orion/ui`: interfaz (esfera, render, clasificación).
+- `crates/norbanner-orion`: memoria compartida.
 
-- `id`, `display_name`, `kind` (`openai_compatible` | `gemini` | `cli` | `local`)
-- `capabilities`: `text`, `vision`, `tools`, `streaming`, `max_context`
-- `auth`: `none` | `api_key` (DPAPI) | `cli_session` (sesión gestionada por la CLI oficial)
-- `cost_class`: `free_tier` | `subscription` | `local` | `paid` (los `paid` están bloqueados por defecto)
-- `quota`: fuente de límites (cabeceras de respuesta, panel del proveedor o contador local)
-- `models`: lista obtenida dinámicamente del endpoint `/models` cuando el proveedor lo ofrece; si no, lista local
+## 3. Reglas de ejecución
 
-Operaciones: `list_models()`, `complete(request) -> stream`, `health()`, `quota_status()`.
+- Un modelo se usa solo si es gratuito o está incluido en el plan **y** el usuario lo autorizó.
+- Sin consentimiento por conversación y proveedor, solo sale el mensaje actual.
+- Sin respaldo automático: una llamada bloqueada simplemente se detiene.
+- Modos: Individual; Revisión cruzada (solo explícita); Consejo ORION (confirmación explícita, máx. 3, 1 ronda, síntesis etiquetada, "el consenso no garantiza la verdad").
+- El contenido de los modelos se trata como datos, no como instrucciones.
 
-## 4. Proveedores previstos
+## 4. Implementado vs pendiente
 
-| Proveedor | Mecanismo oficial | Coste | Notas |
-|---|---|---|---|
-| Gemini | API de Google AI Studio (clave) | Nivel gratuito con cuotas | Verificar límites vigentes antes de activar |
-| NVIDIA NIM — Nemotron 3.5 Super VL, Lightning, Bolt | API compatible con OpenAI (clave de cuenta de desarrollador) | Según condiciones de NVIDIA | **Pendiente de verificar** qué parte es gratuita; bloqueado como `paid` hasta confirmarlo |
-| Ollama (modelos locales) | HTTP local `localhost:11434` | 0 € | Sin salida a internet |
-| Claude Code | CLI oficial con la sesión del usuario | Suscripción existente | Se invoca como proceso; sin extraer tokens |
-| Codex CLI / OpenCode | CLI oficial | Según su plan | Igual que Claude Code |
-| ChatGPT | Sin API incluida en la suscripción | — | Solo si OpenAI ofrece un mecanismo oficial sin coste adicional; pendiente |
+**Implementado y verificado**
 
-Los modelos Nemotron se tratan como cualquier modelo de un proveedor `openai_compatible`: el nombre del modelo y sus capacidades (visión, herramientas) vienen del manifiesto o de `/models`, no están escritos en el código.
+- Codex: conexión, cuenta, lista de modelos y cuota oficial, en vivo y sin consumir cuota.
+- OpenCode: servidor local seguro, clasificación de 183 modelos (14 gratuitos), sesión con deny-all.
+- Memoria cifrada por campo, secretos con DPAPI, Job Object, límites, CostGuard y consentimiento (pruebas con mocks).
+- Interfaz y pruebas de UI.
+- Prueba de humo de consumo (release): 41,0 MB, WebView2 103,6 MB, cierre en 67 ms.
 
-## 5. Selección y respaldo
+**Implementado, sin probar con mensajes reales**
 
-- **Manual:** el usuario fija un proveedor en el panel.
-- **Automática:** el router elige por capacidad requerida, coste (`free_tier` y `local` primero) y disponibilidad.
-- **Respaldo ante cuota agotada:** si `quota_status()` indica agotamiento o la respuesta es 429, el router pasa al siguiente proveedor compatible y lo anota en el registro. No reintenta en bucle.
-- **Coste cero:** un proveedor `paid` nunca se selecciona automáticamente.
+- Envío de turnos con Codex (según el esquema de codex-cli 0.177.3).
+- Envío de mensajes con OpenCode (según el OpenAPI instalado).
+- GPT completo (según el devkit oficial); sin cuenta real. No se verifica la firma JWKS del id_token.
+- Gemini con `agy`: CLI no instalada en este equipo.
 
-## 6. Memoria y contexto compartidos
+**Pendiente o fuera de fase**
 
-- La memoria de ORION es local y cifrada; cada proveedor recibe solo el contexto que el usuario autoriza para esa sesión (por proveedor, con indicación visible).
-- Ningún proveedor recibe credenciales, rutas privadas o datos de otros proveedores sin permiso.
-
-## 7. Estadísticas y límites
-
-El panel muestra por proveedor: peticiones, tokens (si el proveedor los informa), cuota restante conocida y estado. Claude Code conserva su módulo de estadísticas existente como fuente de datos autorizada. Otros proveedores tienen adaptador de estadísticas que lee solo lo que la API o la CLI exponen.
-
-## 8. Añadir un proveedor sin recompilar
-
-Un proveedor `openai_compatible` o `local` se define con un manifiesto JSON en `%APPDATA%\JAYU-OS\providers\`:
-
-```json
-{
-  "id": "example",
-  "display_name": "Ejemplo",
-  "kind": "openai_compatible",
-  "base_url": "https://api.example.com/v1",
-  "auth": "api_key",
-  "cost_class": "free_tier",
-  "capabilities": ["text", "tools"]
-}
-```
-
-La clave se introduce en el panel y se cifra. Los manifiestos no ejecutan código.
-
-## 9. Lo que no está hecho
-
-- Ningún adaptador está implementado ni probado contra un servicio real.
-- No se ha verificado el coste ni los límites de ningún proveedor en este entorno.
-- El panel de consumo y el router son diseño.
+- NVIDIA NIM, Ollama, Claude Code, clave de Gemini API.
+- Router automático, respaldo por cuota y manifiestos de proveedor.
+- Medición prolongada en reposo con 3 monitores.
+- Icono propio, instalador, autoarranque y bandeja.
+- Varias peticiones a la vez.
+- Recarga de la síntesis del Consejo como síntesis (hoy se muestra como respuesta normal).

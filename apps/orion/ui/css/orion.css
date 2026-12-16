@@ -106,8 +106,10 @@ textarea { width: 100%; resize: none; }
 .sphere .ring { stroke: var(--orion-violet-2); opacity: .5; transform-origin: 100px 100px; transform: rotate(-24deg); }
 .sphere .core { transform-origin: 100px 100px; }
 .sphere-label { color: var(--text-2); font-size: 12px; min-width: 90px; }
-.sphere[data-state=idle] .core { animation: breathe 6s ease-in-out infinite; }
-.sphere[data-state=idle] .halo { animation: halo 6s ease-in-out infinite; }
+/* Idle is static on purpose: an endless animation keeps the WebView2 GPU
+   process repainting (~75 % of a core measured with breathe/halo + blur).
+   ORION must cost ~0 at rest; it only moves while it is working. */
+.sphere[data-state=idle] .halo { opacity: .45; }
 .sphere[data-state=processing] .orbit { opacity: 1; animation: spin 1.6s linear infinite; }
 .sphere[data-state=processing] .halo { opacity: .8; }
 .sphere[data-state=responding] .halo { opacity: .85; }
@@ -171,3 +173,9 @@ textarea { width: 100%; resize: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.send-reason { margin: 0 4px 6px; }
+.send-reason[hidden] { display: none; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.switch-row { align-items: flex-start; gap: 10px; }
+select option.unavailable { color: var(--error); }
