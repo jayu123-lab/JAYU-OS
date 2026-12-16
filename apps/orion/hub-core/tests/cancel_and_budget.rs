@@ -295,3 +295,32 @@ async fn the_reservation_uses_the_model_output_limit_when_the_cap_cannot_be_enfo
     ));
     assert_eq!(mock.calls(), 0);
 }
+
+#[tokio::test]
+async fn a_poisoned_provider_stays_blocked_after_the_orchestrator_is_rebuilt() {
+    let stuck = MockProvider::new(GPT, Scenario::StopUnconfirmed);
+    let h = harness(std::slice::from_ref(&stuck), &[], Limits::default());
+    let error = chat(&h, GPT, "hola").await.unwrap_err();
+    assert!(
+        matches!(error, HubError::Provider(ProviderError::StopUnconfirmed(_))),
+        "{error:?}"
+    );
+    // The stop was not confirmed: provider blocked and slot retained.
+    assert!(h.orch.is_busy(), "la plaza se retiene");
+    // A rebuilt orchestrator (personality or declaration change) shares the guard.
+    let fresh = rebuild(&h);
+    assert!(
+        fresh.is_busy(),
+        "la plaza retenida sobrevive a la reconstrucción"
+    );
+    let request = input(&h, GPT, "otra");
+    let error = fresh
+        .chat(request, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, HubError::Provider(ProviderError::Blocked(m)) if m.contains("reinicia ORION")),
+        "{error:?}"
+    );
+    assert_eq!(stuck.calls(), 1);
+}

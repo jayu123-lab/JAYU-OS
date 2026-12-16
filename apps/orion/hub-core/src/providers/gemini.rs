@@ -453,6 +453,17 @@ impl GeminiAdapter {
     }
 }
 
+/// Kills the process tree. Returns `otherwise` when it is confirmed dead and
+/// `StopUnconfirmed` when it is not (the orchestrator then blocks the provider).
+async fn stop_child(child: &mut procs::ManagedChild, otherwise: ProviderError) -> ProviderError {
+    match child.kill().await {
+        Ok(()) => otherwise,
+        Err(_) => ProviderError::StopUnconfirmed(
+            "no se pudo confirmar que el proceso de agy se detuvo".into(),
+        ),
+    }
+}
+
 #[async_trait]
 impl ProviderAdapter for GeminiAdapter {
     fn id(&self) -> ProviderId {
@@ -583,8 +594,9 @@ impl ProviderAdapter for GeminiAdapter {
             });
         }
         let (Some(stdout), Some(mut stderr)) = (child.take_stdout(), child.take_stderr()) else {
-            let _ = child.kill().await;
-            return Err(ProviderError::Protocol("agy sin salida".into()));
+            return Err(
+                stop_child(&mut child, ProviderError::Protocol("agy sin salida".into())).await,
+            );
         };
         let err_task = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -605,11 +617,14 @@ impl ProviderAdapter for GeminiAdapter {
         tokio::pin!(deadline);
         loop {
             let line = tokio::select! {
-                () = cancel.cancelled() => { let _ = child.kill().await; return Err(ProviderError::Cancelled); }
-                () = stop.cancelled() => { let _ = child.kill().await; return Err(ProviderError::Cancelled); }
+                () = cancel.cancelled() => { return Err(stop_child(&mut child, ProviderError::Cancelled).await); }
+                () = stop.cancelled() => { return Err(stop_child(&mut child, ProviderError::Cancelled).await); }
                 () = &mut deadline => {
-                    let _ = child.kill().await;
-                    return Err(ProviderError::Incomplete("agy tardó demasiado en responder".into()));
+                    return Err(stop_child(
+                        &mut child,
+                        ProviderError::Incomplete("agy tardó demasiado en responder".into()),
+                    )
+                    .await);
                 }
                 l = lines.next_line() => l,
             };

@@ -133,6 +133,10 @@ Pendiente: medición con 3 monitores y en uso real.
 - El icono es provisional (el de JAYU OS).
 - Sin autoarranque, bandeja ni instalador.
 - Consumo: falta la medición con 3 monitores y en uso real.
+- Una base de memoria escrita por la versión intermedia 1955e9b (nunca usada fuera de pruebas temporales) podría conservar un prefijo `raw1:` de más al migrar; no aplica a perfiles nuevos.
+- Si un modelo de OpenCode no declara `limit.output`, ORION reserva 32 768 tokens pero OpenCode no impone ese tope: el cargo real puede superar la reserva (el presupuesto queda saturado, nunca ignorado).
+- GPT puede enviar si el propietario activa la declaración de no tener créditos y autoriza un modelo: es una decisión explícita del propietario.
+- Un proveedor bloqueado por no confirmar su parada y las plazas que retiene sobreviven a cambiar la personalidad o una declaración; solo se liberan reiniciando ORION.
 - Incidente: durante el desarrollo se ejecutó una vez un cierre por nombre de proceso (`opencode.exe`). No se repetirá; la app solo cierra procesos por PID propios.
 
 ## 9. Recuperación

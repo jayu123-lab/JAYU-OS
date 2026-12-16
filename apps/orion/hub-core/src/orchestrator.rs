@@ -293,6 +293,53 @@ struct Job<'a> {
     require_consent: bool,
 }
 
+/// Execution slots and blocked providers. ONE instance lives as long as ORION
+/// (the app creates it once and hands it to every orchestrator it builds), so
+/// rebuilding the orchestrator (personality, declarations) never re-enables a
+/// poisoned provider nor frees a slot kept by a call that never confirmed its
+/// stop. Only restarting ORION does.
+pub struct DispatchGuard {
+    slots: Arc<Semaphore>,
+    max: usize,
+    /// Providers whose adapter never returned, or never confirmed that its
+    /// process stopped. They accept no new sends until ORION restarts.
+    poisoned: Mutex<Vec<ProviderId>>,
+}
+
+impl DispatchGuard {
+    #[must_use]
+    pub fn new(max_concurrency: usize) -> Arc<Self> {
+        let max = max_concurrency.clamp(1, 2);
+        Arc::new(Self {
+            slots: Arc::new(Semaphore::new(max)),
+            max,
+            poisoned: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Slots in use right now.
+    #[must_use]
+    pub fn busy(&self) -> usize {
+        self.max.saturating_sub(self.slots.available_permits())
+    }
+
+    /// Fail closed: a poisoned lock counts as poisoned.
+    #[must_use]
+    pub fn is_poisoned(&self, provider: ProviderId) -> bool {
+        self.poisoned
+            .lock()
+            .map_or(true, |list| list.contains(&provider))
+    }
+
+    pub fn poison(&self, provider: ProviderId) {
+        if let Ok(mut list) = self.poisoned.lock()
+            && !list.contains(&provider)
+        {
+            list.push(provider);
+        }
+    }
+}
+
 pub struct Orchestrator {
     adapters: Vec<Arc<dyn ProviderAdapter>>,
     memory: Arc<Mutex<Memory>>,
@@ -303,12 +350,9 @@ pub struct Orchestrator {
     sink: Mutex<Option<mpsc::Sender<HubEvent>>>,
     recent_calls: Mutex<VecDeque<Instant>>,
     next_request: AtomicU64,
-    /// Execution slots shared by every call (chat, review, Council,
-    /// synthesis). A slot is held until the adapter really returned.
-    slots: Arc<Semaphore>,
-    /// Providers whose adapter never returned, not even after `shutdown()`.
-    /// They accept no new sends until ORION restarts.
-    poisoned: Mutex<Vec<ProviderId>>,
+    /// Execution slots (shared by every call: chat, review, Council,
+    /// synthesis) and blocked providers; outlives this orchestrator.
+    dispatch: Arc<DispatchGuard>,
 }
 
 fn estimate_tokens(chars: usize) -> u64 {
@@ -482,6 +526,7 @@ impl Orchestrator {
         personality: Personality,
         limits: Limits,
         authorizations: UserAuthorizations,
+        dispatch: Arc<DispatchGuard>,
     ) -> Self {
         let limits = limits.normalized();
         Self {
@@ -489,8 +534,7 @@ impl Orchestrator {
             memory,
             guard,
             personality,
-            slots: Arc::new(Semaphore::new(limits.max_concurrency)),
-            poisoned: Mutex::new(Vec::new()),
+            dispatch,
             limits,
             authorizations: Mutex::new(authorizations),
             sink: Mutex::new(None),
@@ -508,9 +552,7 @@ impl Orchestrator {
     /// returned (or was shut down), never merely because the user cancelled.
     #[must_use]
     pub fn busy(&self) -> usize {
-        self.limits
-            .max_concurrency
-            .saturating_sub(self.slots.available_permits())
+        self.dispatch.busy()
     }
 
     /// True while any call still holds a slot.
@@ -548,11 +590,7 @@ impl Orchestrator {
 
     /// Fails when the provider's adapter did not confirm a stop earlier.
     fn ensure_not_poisoned(&self, provider: ProviderId) -> Result<(), HubError> {
-        let poisoned = self
-            .poisoned
-            .lock()
-            .map_or(true, |list| list.contains(&provider));
-        if poisoned {
+        if self.dispatch.is_poisoned(provider) {
             return Err(HubError::Provider(ProviderError::Blocked(
                 "el proveedor no confirmó la parada; reinicia ORION".into(),
             )));
@@ -561,11 +599,7 @@ impl Orchestrator {
     }
 
     fn poison(&self, provider: ProviderId) {
-        if let Ok(mut list) = self.poisoned.lock()
-            && !list.contains(&provider)
-        {
-            list.push(provider);
-        }
+        self.dispatch.poison(provider);
     }
 
     fn adapter(&self, provider: ProviderId) -> Result<Arc<dyn ProviderAdapter>, HubError> {
@@ -638,7 +672,7 @@ impl Orchestrator {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(HubError::Cancelled),
-            permit = Arc::clone(&self.slots).acquire_owned() => {
+            permit = Arc::clone(&self.dispatch.slots).acquire_owned() => {
                 permit.map_err(|_| HubError::Cancelled)
             }
         }
@@ -906,6 +940,17 @@ impl Orchestrator {
             self.poison(provider);
         }
 
+        // The adapter returned but could not confirm that its process stopped:
+        // same treatment as an adapter that never returned.
+        let unconfirmed = matches!(
+            &finished,
+            Some(Ok((Err(ProviderError::StopUnconfirmed(_)), _)))
+        );
+        if unconfirmed {
+            stuck.store(true, Ordering::SeqCst);
+            self.poison(provider);
+        }
+
         let result = match finished {
             None => Err(ProviderError::Protocol(
                 "el adaptador no respondió a la cancelación; se detuvo su servidor".into(),
@@ -952,7 +997,7 @@ impl Orchestrator {
                 })
             }
             Err(error) => {
-                let actual = if abandoned {
+                let actual = if abandoned || unconfirmed {
                     reservation.reserved
                 } else {
                     Self::failure_tokens(&error, &reservation, input_chars, streamed)

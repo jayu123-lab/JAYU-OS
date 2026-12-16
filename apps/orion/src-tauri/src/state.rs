@@ -14,7 +14,7 @@ use std::{
 use norbanner_orion::{Error as MemoryError, Memory, Provider};
 use orion_hub_core::{
     cost::{CostGuard, UserAuthorizations},
-    orchestrator::{Limits, Orchestrator},
+    orchestrator::{DispatchGuard, Limits, Orchestrator},
     personality::Personality,
     provider::{ProviderAdapter, ProviderId},
     providers::{
@@ -26,6 +26,7 @@ use orion_hub_core::{
     secrets::{DpapiStore, SecretError, SecretStore},
     vault::VaultCipher,
 };
+use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -43,6 +44,13 @@ pub struct AppState {
     /// One generation counter and save lock for every GPT adapter instance.
     gpt_session: Arc<GptSessionGuard>,
     adapters: RwLock<Vec<Arc<dyn ProviderAdapter>>>,
+    /// Commands that use an adapter (connect, disconnect, models, status...)
+    /// hold it shared for the whole call; replacing an adapter takes it
+    /// exclusively, so no call runs on a retired adapter.
+    gate: Arc<AsyncRwLock<()>>,
+    /// Slots and blocked providers; created once, shared by every orchestrator
+    /// so rebuilding one never re-enables a blocked provider.
+    dispatch: Arc<DispatchGuard>,
     pub memory: Arc<Mutex<Memory>>,
     orchestrator: RwLock<Arc<Orchestrator>>,
     pub settings: Mutex<Settings>,
@@ -57,6 +65,7 @@ fn build_orchestrator(
     memory: &Arc<Mutex<Memory>>,
     personality: Personality,
     authorizations: UserAuthorizations,
+    dispatch: &Arc<DispatchGuard>,
 ) -> Arc<Orchestrator> {
     Arc::new(Orchestrator::new(
         adapters.to_vec(),
@@ -65,6 +74,7 @@ fn build_orchestrator(
         personality,
         Limits::default(),
         authorizations,
+        Arc::clone(dispatch),
     ))
 }
 
@@ -130,17 +140,21 @@ impl AppState {
             .iter()
             .map(|id| build_adapter(*id, &sandbox, &secrets, &gpt_session, &settings))
             .collect();
+        let dispatch = DispatchGuard::new(Limits::default().max_concurrency);
         let orchestrator = build_orchestrator(
             &adapters,
             &memory,
             Personality::load(&dir),
             settings.authorizations.clone(),
+            &dispatch,
         );
         Ok(Self {
             dir,
             secrets,
             gpt_session,
             adapters: RwLock::new(adapters),
+            gate: Arc::new(AsyncRwLock::new(())),
+            dispatch,
             memory,
             orchestrator: RwLock::new(orchestrator),
             settings: Mutex::new(settings),
@@ -157,6 +171,19 @@ impl AppState {
             .read()
             .map(|a| a.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Shared hold on the adapters for the duration of one command. Take it
+    /// BEFORE choosing the adapter, and keep it until the call returns.
+    /// Waits while an adapter is being replaced (bounded).
+    pub async fn lease(&self) -> Result<AdapterLease, UiError> {
+        let guard = tokio::time::timeout(REPLACE_TIMEOUT, Arc::clone(&self.gate).read_owned())
+            .await
+            .map_err(|_| UiError::busy())?;
+        Ok(AdapterLease {
+            adapters: self.adapters(),
+            _guard: guard,
+        })
     }
 
     pub fn orchestrator(&self) -> Result<Arc<Orchestrator>, UiError> {
@@ -194,7 +221,13 @@ impl AppState {
             .map_err(|_| UiError::internal("ajustes bloqueados"))?
             .authorizations
             .clone();
-        let fresh = build_orchestrator(&self.adapters(), &self.memory, personality, auth);
+        let fresh = build_orchestrator(
+            &self.adapters(),
+            &self.memory,
+            personality,
+            auth,
+            &self.dispatch,
+        );
         *self
             .orchestrator
             .write()
@@ -214,6 +247,11 @@ impl AppState {
         // The slot is held through the whole replacement, so no request can
         // start (or take the old orchestrator) in between.
         let _exclusive = self.exclusive()?;
+        // No command may be using an adapter while it is replaced (waits for
+        // the ones in flight, and refuses to wait forever).
+        let _gate = tokio::time::timeout(REPLACE_TIMEOUT, self.gate.write())
+            .await
+            .map_err(|_| UiError::busy())?;
         // The old adapter must be fully stopped (a login in progress included)
         // BEFORE the new one is published. If it does not stop, nothing changes.
         let old = self.adapters().into_iter().find(|a| a.id() == provider);
@@ -263,6 +301,7 @@ impl AppState {
                 &self.memory,
                 Personality::load(&self.dir),
                 next.authorizations.clone(),
+                &self.dispatch,
             );
             *self
                 .orchestrator
@@ -361,6 +400,23 @@ impl AppState {
     }
 }
 
+/// The adapters as they were when the lease was taken, plus the shared hold
+/// that keeps them from being replaced meanwhile.
+pub struct AdapterLease {
+    adapters: Vec<Arc<dyn ProviderAdapter>>,
+    _guard: OwnedRwLockReadGuard<()>,
+}
+
+impl AdapterLease {
+    pub fn all(&self) -> Vec<Arc<dyn ProviderAdapter>> {
+        self.adapters.clone()
+    }
+
+    pub fn adapter(&self, provider: ProviderId) -> Option<Arc<dyn ProviderAdapter>> {
+        self.adapters.iter().find(|a| a.id() == provider).cloned()
+    }
+}
+
 /// The user's two declarations, as the UI reads them.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Declarations {
@@ -434,17 +490,21 @@ mod tests {
             .map(|id| build_adapter(*id, &dir, &secrets, &gpt_session, &settings))
             .collect();
         let memory = Arc::new(Mutex::new(Memory::in_memory().unwrap()));
+        let dispatch = DispatchGuard::new(Limits::default().max_concurrency);
         let orchestrator = build_orchestrator(
             &adapters,
             &memory,
             Personality::default(),
             settings.authorizations.clone(),
+            &dispatch,
         );
         Arc::new(AppState {
             dir,
             secrets,
             gpt_session,
             adapters: RwLock::new(adapters),
+            gate: Arc::new(AsyncRwLock::new(())),
+            dispatch,
             memory,
             orchestrator: RwLock::new(orchestrator),
             settings: Mutex::new(settings),

@@ -1230,13 +1230,14 @@ impl ProviderAdapter for GptAdapter {
 
     async fn connect(&self) -> ProviderResult<ConnectFlow> {
         let inner = self.inner.clone();
+        // This login belongs to the generation current NOW, captured before any
+        // read of the store or any await; a `disconnect` since then makes the
+        // result be discarded (checked under the save lock in `finish_login`).
+        let generation = inner.session.generation.load(Ordering::SeqCst);
         if inner.load_session()?.is_some_and(|s| s.has_plan_scope()) {
             return Ok(ConnectFlow::AlreadyConnected);
         }
         inner.cancel_pending();
-        // This login belongs to the generation current now; a `disconnect`
-        // during it makes the result be discarded.
-        let generation = inner.session.generation.load(Ordering::SeqCst);
         let disc = inner.discovery().await?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
             ProviderError::Protocol("no se pudo abrir el receptor local de inicio de sesión".into())
@@ -2209,6 +2210,39 @@ mod tests {
         release.notify_one();
         assert!(matches!(login.await, Ok(Err(ProviderError::Cancelled))));
         assert!(matches!(a.inner.load_session(), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_login_started_before_a_disconnect_saves_nothing_afterwards() {
+        let guard = GptSessionGuard::new();
+        let store = Arc::new(MemoryStore::new());
+        let a = GptAdapter::new(store.clone(), false, guard.clone());
+        let b = GptAdapter::new(store.clone(), false, guard);
+        // `a` (about to be retired) captured its generation, then `b` disconnects.
+        let generation = a.inner.session.generation.load(Ordering::SeqCst);
+        let _ = b.disconnect().await;
+        let disc = Discovery {
+            authorization_endpoint: "http://127.0.0.1:1/authorize".into(),
+            token_endpoint: "http://127.0.0.1:1/token".into(),
+            revocation_endpoint: None,
+        };
+        let result = a
+            .inner
+            .finish_login(
+                generation,
+                &disc,
+                CallbackResult {
+                    code: "C".into(),
+                    client_id: "cid_1".into(),
+                },
+                "http://127.0.0.1:1/auth/callback",
+                "VERIFIER",
+                "NO",
+            )
+            .await;
+        assert!(matches!(result, Err(ProviderError::Cancelled)));
+        assert!(matches!(a.inner.load_session(), Ok(None)));
+        assert!(matches!(a.inner.saved_client_id(), Ok(None)));
     }
 
     #[tokio::test]

@@ -292,6 +292,7 @@ mod tests {
                 Personality::default(),
                 Limits::default(),
                 auth,
+                orion_hub_core::orchestrator::DispatchGuard::new(Limits::default().max_concurrency),
             )),
             conversation,
             events: Arc::new(Mutex::new(Vec::new())),

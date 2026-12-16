@@ -83,6 +83,10 @@ Piezas:
 
 - Diálogos de Consejo/revisión y declaraciones no probados con la ventana real (solo lógica y humo).
 - Al reconstruir el orquestador (cambiar declaración o personalidad) se reinicia el contador de ritmo.
+- Una base de memoria escrita por la versión intermedia 1955e9b (nunca usada fuera de pruebas temporales) podría conservar un prefijo `raw1:` de más al migrar; no aplica a perfiles nuevos.
+- Si un modelo de OpenCode no declara `limit.output`, ORION reserva 32 768 tokens pero OpenCode no impone ese tope: el cargo real puede superar la reserva (el presupuesto queda saturado, nunca ignorado).
+- GPT puede enviar si el propietario activa la declaración de no tener créditos y autoriza un modelo: es una decisión explícita del propietario.
+- Un proveedor bloqueado por no confirmar su parada y las plazas que retiene sobreviven a cambiar la personalidad o una declaración; solo se liberan reiniciando ORION.
 - Incidente: durante el desarrollo se ejecutó una vez un cierre por nombre de proceso (`opencode.exe`); no se repetirá, la app solo cierra procesos por PID propios.
 - Medición con 3 monitores y en uso real.
 - Fuera de fase: NVIDIA NIM, Ollama, Claude Code, clave de Gemini API, router automático, respaldo por cuota y manifiestos.

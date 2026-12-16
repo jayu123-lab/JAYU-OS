@@ -46,6 +46,8 @@ pub enum Scenario {
     Stubborn,
     /// Sends one delta and never returns, not even after `shutdown()`.
     Unkillable,
+    /// Returns at once, saying its process could not be confirmed stopped.
+    StopUnconfirmed,
 }
 
 impl Scenario {
@@ -330,6 +332,16 @@ impl MockProvider {
             Scenario::Fail => Err(ProviderError::Protocol(
                 "MOCK: fallo interno simulado".into(),
             )),
+            Scenario::StopUnconfirmed => {
+                let _ = events
+                    .send(StreamEvent::Delta {
+                        text: "parcial".into(),
+                    })
+                    .await;
+                Err(ProviderError::StopUnconfirmed(
+                    "MOCK: el proceso no se pudo parar".into(),
+                ))
+            }
             Scenario::Panic => panic!("MOCK: pánico simulado"),
             Scenario::SlowAck(ack) => {
                 let _ = events

@@ -56,6 +56,7 @@ impl From<&ProviderError> for UiError {
             ProviderError::CostBlocked(d) => Self::new("cost_blocked", d),
             ProviderError::Blocked(d) => Self::new("blocked", d),
             ProviderError::Protocol(d) => Self::new("protocol", d),
+            ProviderError::StopUnconfirmed(d) => Self::new("stop_unconfirmed", d),
         }
     }
 }
@@ -126,6 +127,10 @@ mod tests {
             (ProviderError::CostBlocked("x".into()), "cost_blocked"),
             (ProviderError::Blocked("x".into()), "blocked"),
             (ProviderError::Protocol("x".into()), "protocol"),
+            (
+                ProviderError::StopUnconfirmed("x".into()),
+                "stop_unconfirmed",
+            ),
         ];
         for (error, kind) in cases {
             let ui = UiError::from(&error);

@@ -206,6 +206,10 @@ pub enum ProviderError {
     Blocked(String),
     #[error("error de protocolo: {0}")]
     Protocol(String),
+    /// The adapter returned, but could not confirm that its process (tree)
+    /// stopped. The orchestrator blocks the provider and keeps the slot.
+    #[error("parada no confirmada: {0}")]
+    StopUnconfirmed(String),
 }
 
 pub type ProviderResult<T> = std::result::Result<T, ProviderError>;

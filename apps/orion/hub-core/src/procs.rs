@@ -106,28 +106,62 @@ mod job {
         Ok(())
     }
 
-    /// True when `process` is in ORION's job.
+    /// True when `process` is in ORION's job. An error counts as "no"; use
+    /// `try_process_in_job` when the difference matters.
     pub fn process_in_job(process: HANDLE) -> bool {
+        try_process_in_job(process).unwrap_or(false)
+    }
+
+    /// `Err` when the OS could not answer (or there is no job yet).
+    pub fn try_process_in_job(process: HANDLE) -> Result<bool, String> {
         let Some(job) = PROCESS_JOB.get() else {
-            return false;
+            return Err("ORION no tiene job".into());
         };
         let mut result = BOOL(0);
         // SAFETY: both handles are valid; `result` is a local out-parameter.
         // The job handle is explicit (a NULL job would match ANY job).
-        let ok = unsafe { IsProcessInJob(process, Some(job.0), &mut result) };
-        ok.is_ok() && result.as_bool()
+        unsafe { IsProcessInJob(process, Some(job.0), &mut result) }
+            .map_err(|e| format!("IsProcessInJob falló: {e}"))?;
+        Ok(result.as_bool())
     }
 
-    /// Test helper: is the process with this PID in ORION's job?
+    /// What a test learned about a PID.
     #[cfg(test)]
-    pub fn pid_in_job(pid: u32) -> Option<bool> {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum PidJob {
+        InJob,
+        NotInJob,
+        /// The process ended (exit code is not STILL_ACTIVE).
+        Gone,
+        /// Could not find out: never read as "not in the job".
+        Error(String),
+    }
+
+    /// Test helper: is the process with this PID alive, and in ORION's job?
+    #[cfg(test)]
+    pub fn pid_in_job(pid: u32) -> PidJob {
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
         // SAFETY: plain Win32 calls; the handle is closed below.
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let r = process_in_job(h);
+            let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => h,
+                Err(e) => return PidJob::Error(format!("OpenProcess falló: {e}")),
+            };
+            let mut code = 0u32;
+            let outcome = match GetExitCodeProcess(h, &mut code) {
+                Err(e) => PidJob::Error(format!("GetExitCodeProcess falló: {e}")),
+                Ok(()) if code != STILL_ACTIVE => PidJob::Gone,
+                Ok(()) => match try_process_in_job(h) {
+                    Ok(true) => PidJob::InJob,
+                    Ok(false) => PidJob::NotInJob,
+                    Err(e) => PidJob::Error(e),
+                },
+            };
             let _ = CloseHandle(h);
-            Some(r)
+            outcome
         }
     }
 
@@ -759,13 +793,17 @@ mod tests {
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("no se identificó el navegador: {line}"));
         assert!(
-            line.contains("in_job=Some(false)"),
+            line.contains("in_job=NotInJob"),
             "el navegador está en el job: {line}"
         );
         // The opener (child) has exited and its job is closed: the browser lives.
         std::thread::sleep(Duration::from_secs(2));
-        let alive = job::pid_in_job(pid).is_some();
-        assert!(alive, "el navegador {pid} murió con el job");
+        let state = job::pid_in_job(pid);
+        assert_eq!(
+            state,
+            job::PidJob::NotInJob,
+            "el navegador {pid} no sigue vivo fuera del job"
+        );
         println!("BROWSER pid={pid} sigue vivo tras cerrar el proceso que lo abrió");
     }
 }

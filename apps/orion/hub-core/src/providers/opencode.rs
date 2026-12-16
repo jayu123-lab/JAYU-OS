@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -614,8 +615,9 @@ impl Server {
             .map_err(|_| ProviderError::Protocol("respuesta de OpenCode no válida".into()))
     }
 
-    async fn stop(&self) {
-        let _ = self.child.lock().await.kill().await;
+    /// True when the process tree is confirmed dead.
+    async fn stop(&self) -> bool {
+        self.child.lock().await.kill().await.is_ok()
     }
 }
 
@@ -631,9 +633,18 @@ struct Inner {
     server: Mutex<Option<Arc<Server>>>,
     turn_lock: Mutex<()>,
     idle: OnceLock<IdleTimer>,
+    /// A server could not be confirmed dead. Sticky: the next `send` (and the
+    /// one that saw it) reports `StopUnconfirmed`.
+    stop_failed: AtomicBool,
 }
 
 impl Inner {
+    fn unconfirmed(&self) -> ProviderError {
+        ProviderError::StopUnconfirmed(
+            "no se pudo confirmar que el servidor de OpenCode se detuvo".into(),
+        )
+    }
+
     fn exe(&self) -> Option<PathBuf> {
         if let Some(p) = &self.exe_override {
             return p.is_file().then(|| p.clone());
@@ -657,8 +668,10 @@ impl Inner {
 
     async fn stop(&self) {
         let server = self.server.lock().await.take();
-        if let Some(s) = server {
-            s.stop().await;
+        if let Some(s) = server
+            && !s.stop().await
+        {
+            self.stop_failed.store(true, Ordering::SeqCst);
         }
     }
 
@@ -668,8 +681,12 @@ impl Inner {
             if s.call(Method::GET, "/global/health", None).await.is_ok() {
                 return Ok(s.clone());
             }
-            s.stop().await;
+            let confirmed = s.stop().await;
             *guard = None;
+            if !confirmed {
+                self.stop_failed.store(true, Ordering::SeqCst);
+                return Err(self.unconfirmed());
+            }
         }
         let exe = self
             .exe()
@@ -702,7 +719,10 @@ impl Inner {
         .ok()
         .flatten();
         let Some(base) = base else {
-            let _ = child.kill().await;
+            if child.kill().await.is_err() {
+                self.stop_failed.store(true, Ordering::SeqCst);
+                return Err(self.unconfirmed());
+            }
             return Err(ProviderError::Protocol(
                 "OpenCode no indicó en qué puerto escucha".into(),
             ));
@@ -758,6 +778,7 @@ impl OpenCodeAdapter {
                 server: Mutex::new(None),
                 turn_lock: Mutex::new(()),
                 idle: OnceLock::new(),
+                stop_failed: AtomicBool::new(false),
             }),
         }
     }
@@ -876,6 +897,9 @@ impl ProviderAdapter for OpenCodeAdapter {
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         let _hold = self.inner.idle().hold();
+        if self.inner.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.inner.unconfirmed());
+        }
         if split_model_id(&request.model).is_none() {
             return Err(ProviderError::Protocol(
                 "el modelo debe tener la forma proveedor/modelo".into(),
@@ -890,6 +914,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             // The provider did not confirm the abort or the deletion: the only
             // way to be sure nothing keeps running is to stop the server.
             self.inner.stop().await;
+        }
+        // A failed stop wins over any result: nothing is known to be stopped.
+        if self.inner.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.inner.unconfirmed());
         }
         let (text, usage) = result?;
         if let Some(u) = usage.clone() {

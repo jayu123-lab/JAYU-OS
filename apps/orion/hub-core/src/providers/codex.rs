@@ -846,6 +846,8 @@ struct Client {
     /// Why turns are refused for this process (MCP servers that could not be
     /// switched off...). Reading the account still works.
     startup_block: StdMutex<Option<String>>,
+    /// Shared with `Inner`: set when a kill could not be confirmed.
+    stop_failed: Arc<AtomicBool>,
 }
 
 async fn write_line(stdin: &Mutex<ChildStdin>, value: &Value) -> std::io::Result<()> {
@@ -906,7 +908,9 @@ impl Client {
 
     async fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        let _ = self.child.lock().await.kill().await;
+        if self.child.lock().await.kill().await.is_err() {
+            self.stop_failed.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -989,9 +993,27 @@ struct Inner {
     known_mcp: StdMutex<Vec<String>>,
     /// Arguments placed before `app-server` (tests run a fake through `node`).
     arg_prefix: Vec<String>,
+    /// A process could not be confirmed dead. Sticky: `send` reports
+    /// `StopUnconfirmed` from then on (the orchestrator blocks the provider).
+    stop_failed: Arc<AtomicBool>,
 }
 
 impl Inner {
+    /// The stop failure outranks whatever error came with it.
+    fn stop_error_or(&self, error: ProviderError) -> ProviderError {
+        if self.stop_failed.load(Ordering::SeqCst) {
+            self.unconfirmed()
+        } else {
+            error
+        }
+    }
+
+    fn unconfirmed(&self) -> ProviderError {
+        ProviderError::StopUnconfirmed(
+            "no se pudo confirmar que el servidor de Codex se detuvo".into(),
+        )
+    }
+
     fn exe(&self) -> Option<PathBuf> {
         if let Some(p) = &self.exe_override {
             return p.is_file().then(|| p.clone());
@@ -1071,7 +1093,7 @@ impl Inner {
                 }
                 Err(e) => {
                     client.stop().await;
-                    return Err(e);
+                    return Err(self.stop_error_or(e));
                 }
             }
         }
@@ -1095,7 +1117,10 @@ impl Inner {
         let mut child = procs::spawn_managed(cmd)
             .map_err(|e| ProviderError::Protocol(format!("no se pudo iniciar Codex: {e}")))?;
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
-            let _ = child.kill().await;
+            if child.kill().await.is_err() {
+                self.stop_failed.store(true, Ordering::SeqCst);
+                return Err(self.unconfirmed());
+            }
             return Err(ProviderError::Protocol("Codex sin stdio".into()));
         };
         if let Some(mut stderr) = child.take_stderr() {
@@ -1126,6 +1151,7 @@ impl Inner {
             alive,
             login_error,
             startup_block: StdMutex::new(None),
+            stop_failed: self.stop_failed.clone(),
         });
         let init = json!({
             "clientInfo": {
@@ -1142,7 +1168,7 @@ impl Inner {
         .await;
         if let Err(e) = started {
             client.stop().await;
-            return Err(e);
+            return Err(self.stop_error_or(e));
         }
         Ok(client)
     }
@@ -1189,6 +1215,7 @@ impl CodexAdapter {
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
+                stop_failed: Arc::default(),
             }),
         }
     }
@@ -1205,6 +1232,7 @@ impl CodexAdapter {
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: Vec::new(),
+                stop_failed: Arc::default(),
             }),
         }
     }
@@ -1221,6 +1249,7 @@ impl CodexAdapter {
                 idle: OnceLock::new(),
                 known_mcp: StdMutex::new(Vec::new()),
                 arg_prefix: prefix_args,
+                stop_failed: Arc::default(),
             }),
         }
     }
@@ -1365,8 +1394,11 @@ impl ProviderAdapter for CodexAdapter {
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         let _hold = self.inner.idle().hold();
+        if self.inner.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.inner.unconfirmed());
+        }
         let (client, kind) = tokio::select! {
-            r = self.connected_account() => r?,
+            r = self.connected_account() => r.map_err(|e| self.inner.stop_error_or(e))?,
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
         };
         match kind {
@@ -1408,7 +1440,10 @@ impl ProviderAdapter for CodexAdapter {
         )
         .await;
         *lock(&client.subscriber) = None;
-
+        // A failed stop wins over any result: nothing is known to be stopped.
+        if self.inner.stop_failed.load(Ordering::SeqCst) {
+            return Err(self.inner.unconfirmed());
+        }
         let acc = outcome?;
         if let Some(usage) = acc.usage.clone() {
             let _ = events.send(StreamEvent::Usage(usage)).await;
@@ -1429,6 +1464,19 @@ impl ProviderAdapter for CodexAdapter {
     }
 }
 
+/// `nextCursor` must be absent, null or a string; anything else is a protocol
+/// violation (the barrier fails closed instead of treating it as "no more pages").
+fn next_cursor(page: &Value, method: &str) -> ProviderResult<Option<String>> {
+    match page.get("nextCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(c)) if c.is_empty() => Ok(None),
+        Some(Value::String(c)) => Ok(Some(c.clone())),
+        Some(_) => Err(ProviderError::Protocol(format!(
+            "{method}: nextCursor con un tipo no válido"
+        ))),
+    }
+}
+
 /// Every page of a list method (`data` + `nextCursor`). Fails closed.
 async fn list_all(client: &Client, method: &str, base: Value) -> ProviderResult<Vec<Value>> {
     let mut out = Vec::new();
@@ -1444,9 +1492,9 @@ async fn list_all(client: &Client, method: &str, base: Value) -> ProviderResult<
             return Err(ProviderError::Protocol(format!("{method} sin datos")));
         };
         out.extend(data.iter().cloned());
-        match page.get("nextCursor").and_then(Value::as_str) {
-            Some(c) if !c.is_empty() => cursor = Some(c.to_owned()),
-            _ => return Ok(out),
+        match next_cursor(&page, method)? {
+            Some(c) => cursor = Some(c),
+            None => return Ok(out),
         }
     }
     Err(ProviderError::Protocol(format!(
@@ -1820,6 +1868,27 @@ mod tests {
         );
         assert!(enabled_mcp_servers(&json!({"mcp_servers":[1]})).is_err());
         assert!(enabled_mcp_servers(&json!({"mcp_servers":{"x.y":{}}})).is_err());
+    }
+
+    #[test]
+    fn next_cursor_accepts_only_absent_null_or_string() {
+        let m = "experimentalFeature/list";
+        assert_eq!(next_cursor(&json!({"data": []}), m), Ok(None));
+        assert_eq!(next_cursor(&json!({"nextCursor": null}), m), Ok(None));
+        assert_eq!(next_cursor(&json!({"nextCursor": ""}), m), Ok(None));
+        assert_eq!(
+            next_cursor(&json!({"nextCursor": "abc"}), m),
+            Ok(Some("abc".to_owned()))
+        );
+        for bad in [json!(5), json!(true), json!([]), json!({}), json!(1.5)] {
+            assert!(
+                matches!(
+                    next_cursor(&json!({ "nextCursor": bad }), m),
+                    Err(ProviderError::Protocol(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

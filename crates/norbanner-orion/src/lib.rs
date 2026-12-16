@@ -549,6 +549,23 @@ pub fn fingerprint(request: &str) -> i64 {
     i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
+/// `PRAGMA wal_checkpoint(TRUNCATE)` answers with one row `(busy, log,
+/// checkpointed)`. It only counts when `busy == 0` and every WAL frame was
+/// written back (`log == checkpointed`); otherwise old clear text may remain.
+fn truncate_checkpoint(conn: &Connection) -> std::result::Result<(), String> {
+    let (busy, log, done): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| e.to_string())?;
+    if busy != 0 || log != done {
+        return Err(format!(
+            "the checkpoint did not finish (busy={busy}, log={log}, done={done})"
+        ));
+    }
+    Ok(())
+}
+
 impl Memory {
     /// Opens (or creates) the memory file and brings its schema up to date.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -664,7 +681,8 @@ impl Memory {
         if pending {
             let scrub = conn
                 .execute_batch("VACUUM;")
-                .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+                .map_err(|e| e.to_string())
+                .and_then(|()| truncate_checkpoint(&conn));
             if let Err(error) = scrub {
                 return Err(Error::Crypto(format!(
                     "the migration was saved but cleaning the old clear text failed ({error}); \
@@ -1896,6 +1914,29 @@ mod tests {
         let conversation = memory.conversations(memory.project("proyecto-visible").unwrap());
         assert_eq!(conversation.unwrap().len(), 1);
         drop(memory);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unfinished_checkpoint_is_reported_as_pending() {
+        let path = temp_path("checkpoint");
+        let a = Connection::open(&path).unwrap();
+        a.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('uno');",
+        )
+        .unwrap();
+        assert!(truncate_checkpoint(&a).is_ok(), "sin lectores termina");
+        // A second connection keeps a read snapshot open while `a` writes.
+        let b = Connection::open(&path).unwrap();
+        b.execute_batch("BEGIN; SELECT * FROM t;").unwrap();
+        a.execute_batch("INSERT INTO t VALUES ('dos');").unwrap();
+        assert!(
+            truncate_checkpoint(&a).is_err(),
+            "con un lector abierto el checkpoint no termina"
+        );
+        b.execute_batch("COMMIT;").unwrap();
+        assert!(truncate_checkpoint(&a).is_ok());
+        drop((a, b));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

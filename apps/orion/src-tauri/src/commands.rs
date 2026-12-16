@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::{
     error::UiError,
     events::{self, Emit, Plan},
-    state::AppState,
+    state::{AdapterLease, AppState},
 };
 
 type St<'a> = State<'a, Arc<AppState>>;
@@ -36,12 +36,17 @@ fn provider_of(text: &str) -> Res<ProviderId> {
         .ok_or_else(|| UiError::invalid(&format!("proveedor no permitido: {text}")))
 }
 
-fn adapter_of(state: &AppState, provider: ProviderId) -> Res<Arc<dyn ProviderAdapter>> {
-    state
-        .adapters()
-        .into_iter()
-        .find(|a| a.id() == provider)
-        .ok_or_else(|| UiError::invalid("proveedor no disponible"))
+/// Takes the shared hold on the adapters, then picks one. Keep the lease alive
+/// until the adapter call returns: it keeps the adapter from being replaced.
+async fn leased(
+    state: &AppState,
+    provider: ProviderId,
+) -> Res<(AdapterLease, Arc<dyn ProviderAdapter>)> {
+    let lease = state.lease().await?;
+    let adapter = lease
+        .adapter(provider)
+        .ok_or_else(|| UiError::invalid("proveedor no disponible"))?;
+    Ok((lease, adapter))
 }
 
 /// The UI sends ids as numbers, but a `<select>` hands back text: accept both.
@@ -143,8 +148,9 @@ pub async fn hub_status(
 ) -> Res<Value> {
     let probe = probe.unwrap_or(false);
     let only = provider.as_deref().map(provider_of).transpose()?;
-    let queries = state
-        .adapters()
+    let lease = state.lease().await?;
+    let queries = lease
+        .all()
         .into_iter()
         .filter(|a| only.is_none_or(|id| a.id() == id))
         .map(|adapter| status_item(adapter, probe));
@@ -155,11 +161,10 @@ pub async fn hub_status(
 #[tauri::command]
 pub async fn hub_refresh_quota(state: St<'_>, provider: String) -> Res<Value> {
     let id = provider_of(&provider)?;
-    let orch = state.orchestrator()?;
-    let quota = tokio::time::timeout(STATUS_TIMEOUT, orch.refresh_quota(id))
+    let (_lease, adapter) = leased(&state, id).await?;
+    let quota = tokio::time::timeout(STATUS_TIMEOUT, adapter.quota())
         .await
-        .map_err(|_| UiError::new("timeout", "el proveedor no respondió"))?
-        .map_err(|e| UiError::from(&e))?;
+        .map_err(|_| UiError::new("timeout", "el proveedor no respondió"))?;
     let mut value = serde_json::to_value(&quota).map_err(|e| UiError::internal(&e.to_string()))?;
     redact_strings(&mut value);
     Ok(value)
@@ -180,7 +185,7 @@ pub async fn set_declaration(state: St<'_>, name: String, value: bool) -> Res<Va
 
 #[tauri::command]
 pub async fn hub_connect(state: St<'_>, provider: String) -> Res<Value> {
-    let adapter = adapter_of(&state, provider_of(&provider)?)?;
+    let (_lease, adapter) = leased(&state, provider_of(&provider)?).await?;
     let flow = adapter.connect().await.map_err(|e| UiError::from(&e))?;
     let mut value = serde_json::to_value(flow).map_err(|e| UiError::internal(&e.to_string()))?;
     redact_strings(&mut value);
@@ -189,14 +194,14 @@ pub async fn hub_connect(state: St<'_>, provider: String) -> Res<Value> {
 
 #[tauri::command]
 pub async fn hub_disconnect(state: St<'_>, provider: String) -> Res<()> {
-    let adapter = adapter_of(&state, provider_of(&provider)?)?;
+    let (_lease, adapter) = leased(&state, provider_of(&provider)?).await?;
     adapter.disconnect().await.map_err(|e| UiError::from(&e))
 }
 
 #[tauri::command]
 pub async fn hub_models(state: St<'_>, provider: String) -> Res<Value> {
     let id = provider_of(&provider)?;
-    let adapter = adapter_of(&state, id)?;
+    let (_lease, adapter) = leased(&state, id).await?;
     let models = tokio::time::timeout(MODELS_TIMEOUT, adapter.models())
         .await
         .map_err(|_| UiError::new("timeout", "el proveedor no respondió"))?
