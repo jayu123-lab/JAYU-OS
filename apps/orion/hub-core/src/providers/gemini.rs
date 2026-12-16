@@ -142,6 +142,7 @@ pub fn models_for(config: &GeminiConfig) -> Vec<ModelInfo> {
                 cost,
                 cost_evidence: evidence.to_owned(),
                 is_default: i == 0,
+                output_limit: None,
             }
         })
         .collect()
@@ -582,7 +583,7 @@ impl ProviderAdapter for GeminiAdapter {
             });
         }
         let (Some(stdout), Some(mut stderr)) = (child.take_stdout(), child.take_stderr()) else {
-            child.kill().await;
+            let _ = child.kill().await;
             return Err(ProviderError::Protocol("agy sin salida".into()));
         };
         let err_task = tokio::spawn(async move {
@@ -604,10 +605,10 @@ impl ProviderAdapter for GeminiAdapter {
         tokio::pin!(deadline);
         loop {
             let line = tokio::select! {
-                () = cancel.cancelled() => { child.kill().await; return Err(ProviderError::Cancelled); }
-                () = stop.cancelled() => { child.kill().await; return Err(ProviderError::Cancelled); }
+                () = cancel.cancelled() => { let _ = child.kill().await; return Err(ProviderError::Cancelled); }
+                () = stop.cancelled() => { let _ = child.kill().await; return Err(ProviderError::Cancelled); }
                 () = &mut deadline => {
-                    child.kill().await;
+                    let _ = child.kill().await;
                     return Err(ProviderError::Incomplete("agy tardó demasiado en responder".into()));
                 }
                 l = lines.next_line() => l,

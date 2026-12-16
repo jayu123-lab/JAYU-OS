@@ -244,3 +244,54 @@ async fn refused_calls_leave_no_trace_in_the_pace_or_loop_counters() {
         HubError::RateLimited
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_adapter_that_never_returns_poisons_its_provider_and_keeps_the_slot() {
+    let stuck = MockProvider::new(GPT, Scenario::Unkillable);
+    let other = ok(GEMINI, "ok");
+    let h = harness(
+        &[Arc::clone(&stuck), Arc::clone(&other)],
+        &[],
+        Limits::default(),
+    );
+    let cancel = CancellationToken::new();
+    let orch = Arc::clone(&h.orch);
+    let request = input(&h, GPT, "hola");
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { orch.chat(request, cancel).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    assert_eq!(run.await.unwrap().unwrap_err(), HubError::Cancelled);
+    assert_eq!(stuck.shutdowns(), 1);
+    assert!(
+        h.orch.is_busy(),
+        "la plaza NO se libera si no hubo confirmación"
+    );
+    // New sends to that provider are refused with a clear message.
+    let error = chat(&h, GPT, "otra").await.unwrap_err();
+    assert!(
+        matches!(&error, HubError::Provider(ProviderError::Blocked(m)) if m.contains("reinicia ORION")),
+        "{error:?}"
+    );
+    assert_eq!(stuck.calls(), 1);
+    // The other provider still works with the remaining slot.
+    assert!(chat(&h, GEMINI, "hola").await.is_ok());
+}
+
+#[tokio::test]
+async fn the_reservation_uses_the_model_output_limit_when_the_cap_cannot_be_enforced() {
+    let mut model = MockProvider::model("mock-free", orion_hub_core::provider::CostClass::Free);
+    model.output_limit = Some(10_000);
+    let mock = MockProvider::with_models(OPENCODE, Scenario::ok("ok"), vec![model]);
+    let h = harness(std::slice::from_ref(&mock), &[], small_output());
+    set_limit(&h, OPENCODE, 5000);
+    // Cap 50 would fit, but the model may answer up to 10 000 tokens.
+    let error = chat(&h, OPENCODE, "hola").await.unwrap_err();
+    assert!(matches!(
+        error,
+        HubError::Provider(ProviderError::QuotaExhausted(_))
+    ));
+    assert_eq!(mock.calls(), 0);
+}

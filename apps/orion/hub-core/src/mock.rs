@@ -44,6 +44,8 @@ pub enum Scenario {
     SlowAck(Duration),
     /// Sends one delta and ignores cancellation until `shutdown()` is called.
     Stubborn,
+    /// Sends one delta and never returns, not even after `shutdown()`.
+    Unkillable,
 }
 
 impl Scenario {
@@ -128,6 +130,7 @@ impl MockProvider {
             cost,
             cost_evidence: "MOCK: coste simulado para pruebas".to_owned(),
             is_default: false,
+            output_limit: None,
         }
     }
 
@@ -336,6 +339,15 @@ impl MockProvider {
                     .await;
                 cancel.cancelled().await;
                 tokio::time::sleep(ack).await;
+                Err(ProviderError::Cancelled)
+            }
+            Scenario::Unkillable => {
+                let _ = events
+                    .send(StreamEvent::Delta {
+                        text: "parcial".into(),
+                    })
+                    .await;
+                std::future::pending::<()>().await;
                 Err(ProviderError::Cancelled)
             }
             Scenario::Stubborn => {

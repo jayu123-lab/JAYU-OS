@@ -20,7 +20,7 @@ use orion_hub_core::{
     providers::{
         codex::CodexAdapter,
         gemini::{GeminiAdapter, GeminiConfig},
-        gpt::GptAdapter,
+        gpt::{GptAdapter, GptSessionGuard},
         opencode::OpenCodeAdapter,
     },
     secrets::{DpapiStore, SecretError, SecretStore},
@@ -34,10 +34,14 @@ use crate::{
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Waiting for a replaced adapter to stop (a pending login can take longer).
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct AppState {
     pub dir: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    /// One generation counter and save lock for every GPT adapter instance.
+    gpt_session: Arc<GptSessionGuard>,
     adapters: RwLock<Vec<Arc<dyn ProviderAdapter>>>,
     pub memory: Arc<Mutex<Memory>>,
     orchestrator: RwLock<Arc<Orchestrator>>,
@@ -70,12 +74,14 @@ fn build_adapter(
     id: ProviderId,
     sandbox: &Path,
     secrets: &Arc<dyn SecretStore>,
+    gpt_session: &Arc<GptSessionGuard>,
     settings: &Settings,
 ) -> Arc<dyn ProviderAdapter> {
     match id {
         ProviderId::OpenAiGpt => Arc::new(GptAdapter::new(
             Arc::clone(secrets),
             settings.gpt_plan_only_confirmed,
+            Arc::clone(gpt_session),
         )),
         ProviderId::OpenAiCodex => Arc::new(CodexAdapter::new(sandbox.to_path_buf())),
         ProviderId::GoogleGemini => Arc::new(GeminiAdapter::new(GeminiConfig::new(
@@ -119,9 +125,10 @@ impl AppState {
 
         let sandbox = dir.join("sandbox");
         let secrets: Arc<dyn SecretStore> = store;
+        let gpt_session = GptSessionGuard::new();
         let adapters: Vec<Arc<dyn ProviderAdapter>> = Provider::ALL
             .iter()
-            .map(|id| build_adapter(*id, &sandbox, &secrets, &settings))
+            .map(|id| build_adapter(*id, &sandbox, &secrets, &gpt_session, &settings))
             .collect();
         let orchestrator = build_orchestrator(
             &adapters,
@@ -132,6 +139,7 @@ impl AppState {
         Ok(Self {
             dir,
             secrets,
+            gpt_session,
             adapters: RwLock::new(adapters),
             memory,
             orchestrator: RwLock::new(orchestrator),
@@ -203,8 +211,23 @@ impl AppState {
             "gemini_plan_declared_free" => ProviderId::GoogleGemini,
             _ => return Err(UiError::invalid("declaración no permitida")),
         };
-        let old = {
-            let _exclusive = self.exclusive()?;
+        // The slot is held through the whole replacement, so no request can
+        // start (or take the old orchestrator) in between.
+        let _exclusive = self.exclusive()?;
+        // The old adapter must be fully stopped (a login in progress included)
+        // BEFORE the new one is published. If it does not stop, nothing changes.
+        let old = self.adapters().into_iter().find(|a| a.id() == provider);
+        if let Some(old) = &old
+            && tokio::time::timeout(REPLACE_TIMEOUT, old.shutdown())
+                .await
+                .is_err()
+        {
+            return Err(UiError::new(
+                "timeout",
+                "el proveedor no terminó de cerrarse; no se cambió nada",
+            ));
+        }
+        {
             // Held until the end so a concurrent settings save cannot be lost.
             let mut current = self
                 .settings
@@ -218,18 +241,25 @@ impl AppState {
             settings::save(&self.dir, &next).map_err(|e| {
                 UiError::internal(&format!("no se pudo guardar settings.json: {}", e.kind()))
             })?;
-            let fresh = build_adapter(provider, &self.dir.join("sandbox"), &self.secrets, &next);
-            let adapters = {
+            let fresh = build_adapter(
+                provider,
+                &self.dir.join("sandbox"),
+                &self.secrets,
+                &self.gpt_session,
+                &next,
+            );
+            let snapshot = {
                 let mut guard = self
                     .adapters
                     .write()
                     .map_err(|_| UiError::internal("adaptadores bloqueados"))?;
-                let slot = guard.iter_mut().find(|a| a.id() == provider);
-                let old = slot.map(|slot| std::mem::replace(slot, fresh));
-                (guard.clone(), old)
+                if let Some(slot) = guard.iter_mut().find(|a| a.id() == provider) {
+                    *slot = fresh;
+                }
+                guard.clone()
             };
             let rebuilt = build_orchestrator(
-                &adapters.0,
+                &snapshot,
                 &self.memory,
                 Personality::load(&self.dir),
                 next.authorizations.clone(),
@@ -239,11 +269,6 @@ impl AppState {
                 .write()
                 .map_err(|_| UiError::internal("el orquestador quedó bloqueado"))? = rebuilt;
             *current = next;
-            adapters.1
-        };
-        // The replaced adapter is idle (no request ran); stop anything it started.
-        if let Some(old) = old {
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, old.shutdown()).await;
         }
         self.declarations()
     }
@@ -388,8 +413,59 @@ mod tests {
         let secrets: Arc<dyn SecretStore> = Arc::new(orion_hub_core::secrets::MemoryStore::new());
         let dir = std::env::temp_dir();
         for id in Provider::ALL {
-            let adapter = build_adapter(id, &dir, &secrets, &Settings::default());
+            let adapter = build_adapter(
+                id,
+                &dir,
+                &secrets,
+                &GptSessionGuard::new(),
+                &Settings::default(),
+            );
             assert_eq!(adapter.id(), id);
         }
+    }
+
+    fn test_state() -> Arc<AppState> {
+        let secrets: Arc<dyn SecretStore> = Arc::new(orion_hub_core::secrets::MemoryStore::new());
+        let dir = std::env::temp_dir().join("orion-state-test");
+        let gpt_session = GptSessionGuard::new();
+        let settings = Settings::default();
+        let adapters: Vec<Arc<dyn ProviderAdapter>> = Provider::ALL
+            .iter()
+            .map(|id| build_adapter(*id, &dir, &secrets, &gpt_session, &settings))
+            .collect();
+        let memory = Arc::new(Mutex::new(Memory::in_memory().unwrap()));
+        let orchestrator = build_orchestrator(
+            &adapters,
+            &memory,
+            Personality::default(),
+            settings.authorizations.clone(),
+        );
+        Arc::new(AppState {
+            dir,
+            secrets,
+            gpt_session,
+            adapters: RwLock::new(adapters),
+            memory,
+            orchestrator: RwLock::new(orchestrator),
+            settings: Mutex::new(settings),
+            tokens: Mutex::new(HashMap::new()),
+            busy: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            seq: AtomicU64::new(1),
+        })
+    }
+
+    #[test]
+    fn a_request_and_a_state_change_exclude_each_other() {
+        let state = test_state();
+        let slot = state.begin_request().expect("slot");
+        assert!(state.exclusive().is_err());
+        assert!(state.replace_personality(Personality::default()).is_err());
+        drop(slot);
+        {
+            let _exclusive = state.exclusive().expect("exclusive");
+            assert!(state.begin_request().is_none());
+        }
+        assert!(state.begin_request().is_some());
     }
 }

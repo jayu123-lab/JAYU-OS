@@ -58,7 +58,15 @@ impl VaultCipher {
     /// Same as `from_store`, deciding "database exists" from its path. Call
     /// it BEFORE opening the database (opening creates the file).
     pub fn for_database(store: &dyn SecretStore, database: &Path) -> Result<Self, SecretError> {
-        Self::from_store(store, database.exists())
+        // `exists()` turns an I/O error into "does not exist" and would let a
+        // new key be created: an error here is returned and no key is made.
+        let exists = database.try_exists().map_err(|e| {
+            SecretError::Store(format!(
+                "no se pudo comprobar la base de datos: {}",
+                e.kind()
+            ))
+        })?;
+        Self::from_store(store, exists)
     }
 }
 
@@ -84,5 +92,20 @@ impl Cipher for VaultCipher {
         self.cipher
             .decrypt(Nonce::from_slice(nonce), body)
             .map_err(|_| "no se pudo descifrar (clave distinta o dato alterado)".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::MemoryStore;
+
+    #[test]
+    fn unreadable_database_path_creates_no_key() {
+        let store = MemoryStore::new();
+        // A NUL in the path makes `try_exists` fail with an I/O error.
+        let bad = Path::new("orion\0.db");
+        assert!(VaultCipher::for_database(&store, bad).is_err());
+        assert!(matches!(store.get_orion(KEY_NAME), Ok(None)));
     }
 }

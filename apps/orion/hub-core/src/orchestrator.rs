@@ -22,7 +22,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -306,10 +306,31 @@ pub struct Orchestrator {
     /// Execution slots shared by every call (chat, review, Council,
     /// synthesis). A slot is held until the adapter really returned.
     slots: Arc<Semaphore>,
+    /// Providers whose adapter never returned, not even after `shutdown()`.
+    /// They accept no new sends until ORION restarts.
+    poisoned: Mutex<Vec<ProviderId>>,
 }
 
 fn estimate_tokens(chars: usize) -> u64 {
     (u64::try_from(chars).unwrap_or(u64::MAX) / 4).max(1)
+}
+
+/// The usage to settle: the provider's figures, with any missing amount
+/// estimated (never counted as 0) and the source downgraded when so.
+fn complete_usage(reported: Option<Usage>, estimated_in: u64, estimated_out: u64) -> Usage {
+    match reported {
+        Some(u) if u.input_tokens.is_some() && u.output_tokens.is_some() => u,
+        Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => Usage {
+            input_tokens: u.input_tokens.or(Some(estimated_in)),
+            output_tokens: u.output_tokens.or(Some(estimated_out)),
+            source: UsageSource::LocalEstimate,
+        },
+        _ => Usage {
+            input_tokens: Some(estimated_in),
+            output_tokens: Some(estimated_out),
+            source: UsageSource::LocalEstimate,
+        },
+    }
 }
 
 fn to_i64(tokens: u64) -> i64 {
@@ -469,6 +490,7 @@ impl Orchestrator {
             guard,
             personality,
             slots: Arc::new(Semaphore::new(limits.max_concurrency)),
+            poisoned: Mutex::new(Vec::new()),
             limits,
             authorizations: Mutex::new(authorizations),
             sink: Mutex::new(None),
@@ -522,6 +544,28 @@ impl Orchestrator {
             .lock()
             .map_err(|_| HubError::Memory("la memoria quedó bloqueada".into()))?;
         f(&guard).map_err(memory_error)
+    }
+
+    /// Fails when the provider's adapter did not confirm a stop earlier.
+    fn ensure_not_poisoned(&self, provider: ProviderId) -> Result<(), HubError> {
+        let poisoned = self
+            .poisoned
+            .lock()
+            .map_or(true, |list| list.contains(&provider));
+        if poisoned {
+            return Err(HubError::Provider(ProviderError::Blocked(
+                "el proveedor no confirmó la parada; reinicia ORION".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn poison(&self, provider: ProviderId) {
+        if let Ok(mut list) = self.poisoned.lock()
+            && !list.contains(&provider)
+        {
+            list.push(provider);
+        }
     }
 
     fn adapter(&self, provider: ProviderId) -> Result<Arc<dyn ProviderAdapter>, HubError> {
@@ -616,6 +660,7 @@ impl Orchestrator {
     async fn prepare(&self, job: &Job<'_>) -> Result<Prepared, HubError> {
         let seat = job.seat;
         let provider = seat.provider;
+        self.ensure_not_poisoned(provider)?;
         let adapter = self.adapter(provider)?;
         let models = adapter.models().await?;
         let info = models
@@ -720,8 +765,11 @@ impl Orchestrator {
         }
 
         let day = today_utc();
-        let wanted = u64::from(self.limits.max_output_tokens)
-            + estimate_tokens(Self::input_chars(&prepared.request));
+        // An adapter that cannot enforce the cap (OpenCode) may answer with up
+        // to the model's output limit: reserve that, never less than the cap.
+        let output =
+            u64::from(self.limits.max_output_tokens).max(prepared.info.output_limit.unwrap_or(0));
+        let wanted = output.saturating_add(estimate_tokens(Self::input_chars(&prepared.request)));
         let reserved = to_i64(wanted);
         if !self.mem(|m| m.reserve_tokens(provider, &day, reserved))? {
             return Err(HubError::Provider(ProviderError::QuotaExhausted(
@@ -808,6 +856,7 @@ impl Orchestrator {
         prepared: &Prepared,
         reservation: Reservation,
         cancel: &CancellationToken,
+        stuck: &AtomicBool,
     ) -> Result<Raw, HubError> {
         let Prepared {
             request_id,
@@ -851,6 +900,11 @@ impl Orchestrator {
         let streamed = streamed_chars.load(Ordering::SeqCst);
         // The adapter never returned, even after `shutdown()`.
         let abandoned = finished.is_none();
+        if abandoned {
+            // Do not free the slot and refuse new sends to this provider.
+            stuck.store(true, Ordering::SeqCst);
+            self.poison(provider);
+        }
 
         let result = match finished {
             None => Err(ProviderError::Protocol(
@@ -864,14 +918,11 @@ impl Orchestrator {
 
         match result {
             Ok((outcome, forwarded)) => {
-                let usage = match outcome.usage.or(forwarded) {
-                    Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => u,
-                    _ => Usage {
-                        input_tokens: Some(estimate_tokens(input_chars)),
-                        output_tokens: Some(estimate_tokens(outcome.text.chars().count())),
-                        source: UsageSource::LocalEstimate,
-                    },
-                };
+                let usage = complete_usage(
+                    outcome.usage.or(forwarded),
+                    estimate_tokens(input_chars),
+                    estimate_tokens(outcome.text.chars().count()),
+                );
                 let tokens = usage
                     .input_tokens
                     .unwrap_or(0)
@@ -993,7 +1044,9 @@ impl Orchestrator {
         stop_on_quota: bool,
         before_send: impl FnOnce() -> Result<(), HubError>,
     ) -> Result<(Prepared, Raw), HubError> {
+        self.ensure_not_poisoned(job.seat.provider)?;
         let permit = self.acquire(cancel).await?;
+        let stuck = AtomicBool::new(false);
         let outcome = async {
             let prepared = self.prepare(&job).await?;
             let reservation = self.admit(&prepared, cancel)?;
@@ -1001,14 +1054,19 @@ impl Orchestrator {
                 self.release(prepared.provider, &reservation);
                 return Err(error);
             }
-            let raw = self.run(&prepared, reservation, cancel).await?;
+            let raw = self.run(&prepared, reservation, cancel, &stuck).await?;
             Ok((prepared, raw))
         }
         .await;
         if stop_on_quota && outcome.as_ref().is_err_and(is_quota_error) {
             cancel.cancel();
         }
-        drop(permit);
+        if stuck.load(Ordering::SeqCst) {
+            // The adapter never returned: the slot is NOT given back.
+            permit.forget();
+        } else {
+            drop(permit);
+        }
         outcome
     }
 
@@ -1231,5 +1289,34 @@ impl Orchestrator {
             synthesis: Some(synthesis),
             notice: COUNCIL_NOTICE,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(i: Option<u64>, o: Option<u64>) -> Option<Usage> {
+        Some(Usage {
+            input_tokens: i,
+            output_tokens: o,
+            source: UsageSource::Official,
+        })
+    }
+
+    #[test]
+    fn a_missing_usage_amount_is_estimated_not_zero() {
+        let u = complete_usage(usage(Some(10), None), 99, 7);
+        assert_eq!((u.input_tokens, u.output_tokens), (Some(10), Some(7)));
+        assert_eq!(u.source, UsageSource::LocalEstimate);
+        let u = complete_usage(usage(None, Some(5)), 99, 7);
+        assert_eq!((u.input_tokens, u.output_tokens), (Some(99), Some(5)));
+        let u = complete_usage(usage(Some(1), Some(2)), 99, 7);
+        assert_eq!((u.input_tokens, u.output_tokens), (Some(1), Some(2)));
+        assert_eq!(u.source, UsageSource::Official);
+        let u = complete_usage(usage(None, None), 99, 7);
+        assert_eq!((u.input_tokens, u.output_tokens), (Some(99), Some(7)));
+        let u = complete_usage(None, 99, 7);
+        assert_eq!(u.source, UsageSource::LocalEstimate);
     }
 }

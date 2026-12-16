@@ -211,6 +211,7 @@ pub fn models_from_list(result: &Value, kind: &AccountKind) -> Vec<ModelInfo> {
                 cost,
                 cost_evidence: evidence.clone(),
                 is_default: m.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                output_limit: None,
             })
         })
         .collect()
@@ -531,20 +532,26 @@ pub fn mcp_status_violations(servers: &[Value]) -> Vec<String> {
     let mut problems = Vec::new();
     for s in servers {
         let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
-        let tools = s
-            .get("tools")
-            .and_then(Value::as_object)
-            .map_or(0, serde_json::Map::len);
-        if tools > 0 {
-            problems.push(format!(
-                "el servidor MCP {name} ofrece {tools} herramientas"
-            ));
+        // Fail closed: no valid `tools` map, or a missing/unknown state, is a
+        // violation. Only a server explicitly "disabled" with no tools is clean.
+        match s.get("tools").and_then(Value::as_object) {
+            Some(t) if t.is_empty() => {}
+            Some(t) => problems.push(format!(
+                "el servidor MCP {name} ofrece {} herramientas",
+                t.len()
+            )),
+            None => problems.push(format!(
+                "el servidor MCP {name} no informa de sus herramientas"
+            )),
         }
-        if matches!(
-            s.get("runtimeStatus").and_then(Value::as_str),
-            Some("connected" | "starting")
-        ) {
-            problems.push(format!("el servidor MCP {name} está en marcha"));
+        match s.get("runtimeStatus").and_then(Value::as_str) {
+            Some("disabled") => {}
+            Some("connected" | "starting") => {
+                problems.push(format!("el servidor MCP {name} está en marcha"));
+            }
+            _ => problems.push(format!(
+                "el servidor MCP {name} tiene un estado ausente o desconocido"
+            )),
         }
     }
     problems
@@ -899,7 +906,7 @@ impl Client {
 
     async fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        self.child.lock().await.kill().await;
+        let _ = self.child.lock().await.kill().await;
     }
 }
 
@@ -1088,7 +1095,7 @@ impl Inner {
         let mut child = procs::spawn_managed(cmd)
             .map_err(|e| ProviderError::Protocol(format!("no se pudo iniciar Codex: {e}")))?;
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
-            child.kill().await;
+            let _ = child.kill().await;
             return Err(ProviderError::Protocol("Codex sin stdio".into()));
         };
         if let Some(mut stderr) = child.take_stderr() {
@@ -1863,17 +1870,33 @@ mod tests {
 
     #[test]
     fn mcp_status_with_tools_or_running_servers_fails() {
-        let ok = vec![
-            json!({"name":"a","tools":{},"runtimeStatus":null}),
-            json!({"name":"b","tools":{},"runtimeStatus":"disabled"}),
-        ];
+        let ok = vec![json!({"name":"b","tools":{},"runtimeStatus":"disabled"})];
         assert!(mcp_status_violations(&ok).is_empty());
         let bad = vec![
-            json!({"name":"a","tools":{"t":{}}}),
+            json!({"name":"a","tools":{"t":{}},"runtimeStatus":"disabled"}),
             json!({"name":"b","tools":{},"runtimeStatus":"connected"}),
             json!({"name":"c","tools":{},"runtimeStatus":"starting"}),
         ];
         assert_eq!(mcp_status_violations(&bad).len(), 3);
+    }
+
+    #[test]
+    fn mcp_status_unknown_shape_fails_closed() {
+        for s in [
+            json!({"name":"a","runtimeStatus":"disabled"}),
+            json!({"name":"a","tools":null,"runtimeStatus":"disabled"}),
+            json!({"name":"a","tools":[],"runtimeStatus":"disabled"}),
+            json!({"name":"a","tools":{}}),
+            json!({"name":"a","tools":{},"runtimeStatus":null}),
+            json!({"name":"a","tools":{},"runtimeStatus":"quizas"}),
+            json!({"name":"a","tools":{},"runtimeStatus":7}),
+            json!("no es un objeto"),
+        ] {
+            assert!(
+                !mcp_status_violations(std::slice::from_ref(&s)).is_empty(),
+                "debe bloquear: {s}"
+            );
+        }
     }
 
     fn limits(used: i64, credits: Value) -> Value {

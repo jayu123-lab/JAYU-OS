@@ -25,7 +25,11 @@
 //!   no se puede verificar por modelo. Los modelos son `Unknown` (bloqueados)
 //!   salvo que el usuario declare `gpt_plan_only_confirmed = true`.
 //! - Desconexión: un contador de generación se incrementa antes de borrar; un
-//!   inicio de sesión en curso solo guarda si la generación no cambió.
+//!   inicio de sesión en curso solo guarda si la generación no cambió. El
+//!   contador y el cerrojo de guardado viven en un `GptSessionGuard` COMPARTIDO
+//!   entre todas las instancias del adaptador: desconectar en una invalida los
+//!   intercambios en curso de cualquier otra. `shutdown` también invalida y
+//!   espera a que termine el guardado/renovación en curso.
 //! - El token se renueva bajo demanda (antes de enviar si le queda menos de un
 //!   minuto), no con un temporizador.
 
@@ -68,6 +72,8 @@ const AGENT_NAME: &str = "JAYU ORION AI HUB";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(180);
 const REFRESH_MARGIN_SECS: i64 = 60;
+/// An exhausted state without a known reset time is forgotten after 15 minutes.
+const UNKNOWN_RESET_TTL_SECS: i64 = 15 * 60;
 const KEY_SESSION: &str = "session";
 const KEY_CLIENT_ID: &str = "client_id";
 /// Prefix of the user message that carries the memory context.
@@ -746,6 +752,27 @@ pub fn reset_from_limit_error(
 
 // ---------------------------------------------------------------- adapter
 
+/// State shared by EVERY `GptAdapter` instance of the process: the session
+/// generation counter and the lock that serialises token saves and refreshes.
+/// Without sharing, a second instance could save tokens after the first one
+/// disconnected, or use a rotated refresh token twice.
+pub struct GptSessionGuard {
+    /// Bumped by `disconnect`/`shutdown` BEFORE they delete anything.
+    generation: AtomicU64,
+    /// Serialises refreshes and saves.
+    lock: Mutex<()>,
+}
+
+impl GptSessionGuard {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            generation: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        })
+    }
+}
+
 #[derive(Clone)]
 enum LoginPhase {
     Idle,
@@ -762,14 +789,15 @@ struct Inner {
     models: Vec<(String, String)>,
     opener: Opener,
     phase: StdMutex<LoginPhase>,
-    /// Serialises refreshes so a rotated refresh token is never used twice.
-    refresh_lock: Mutex<()>,
+    /// Shared generation counter + save/refresh lock (see `GptSessionGuard`).
+    /// A login that started in an older generation must not save its tokens.
+    session: Arc<GptSessionGuard>,
     last_quota: StdMutex<Option<QuotaInfo>>,
     /// Unix seconds until which the plan is exhausted (known reset only).
     exhausted_until: StdMutex<Option<i64>>,
-    /// Bumped by `disconnect` BEFORE it deletes anything. A login that started
-    /// in an older generation must not save its tokens.
-    session_gen: AtomicU64,
+    /// Unix seconds when an exhaustion WITHOUT known reset was noted. It
+    /// expires after `UNKNOWN_RESET_TTL_SECS`.
+    exhausted_since: StdMutex<Option<i64>>,
     /// User declaration: no purchased credits, so plan use costs nothing extra.
     plan_only_confirmed: bool,
 }
@@ -833,9 +861,9 @@ impl Inner {
     }
 
     /// Fails with `Cancelled` when a `disconnect` happened since `generation`.
-    /// Call it while holding `refresh_lock`, together with the save it guards.
+    /// Call it while holding the session lock, together with the save it guards.
     fn ensure_generation(&self, generation: u64) -> ProviderResult<()> {
-        if self.session_gen.load(Ordering::SeqCst) == generation {
+        if self.session.generation.load(Ordering::SeqCst) == generation {
             Ok(())
         } else {
             Err(ProviderError::Cancelled)
@@ -853,17 +881,29 @@ impl Inner {
             exhausted: true,
         });
         *lock(&self.exhausted_until) = resets_at;
+        *lock(&self.exhausted_since) = Some(now_secs());
     }
 
     /// Current quota. An exhausted state with a known reset is cleared once the
-    /// reset time has passed.
+    /// reset time has passed; one without a known reset, after 15 minutes
+    /// (nothing newer says it is still exhausted).
     fn current_quota(&self) -> Option<QuotaInfo> {
+        let now = now_secs();
         let until = *lock(&self.exhausted_until);
-        if until.is_some_and(|u| now_secs() >= u) {
-            *lock(&self.exhausted_until) = None;
-            *lock(&self.last_quota) = None;
+        let since = *lock(&self.exhausted_since);
+        let known_expired = until.is_some_and(|u| now >= u);
+        let unknown_expired =
+            until.is_none() && since.is_some_and(|t| now - t >= UNKNOWN_RESET_TTL_SECS);
+        if known_expired || unknown_expired {
+            self.clear_exhausted();
         }
         lock(&self.last_quota).clone()
+    }
+
+    fn clear_exhausted(&self) {
+        *lock(&self.exhausted_until) = None;
+        *lock(&self.exhausted_since) = None;
+        *lock(&self.last_quota) = None;
     }
 
     async fn discovery(&self) -> ProviderResult<Discovery> {
@@ -957,7 +997,7 @@ impl Inner {
 
     /// A valid access token, refreshing it first when it is about to expire.
     async fn access_token(&self, force_refresh: bool) -> ProviderResult<String> {
-        let _guard = self.refresh_lock.lock().await;
+        let _guard = self.session.lock.lock().await;
         let session = self.load_session()?.ok_or(ProviderError::NotConnected)?;
         if !session.has_plan_scope() {
             return Err(ProviderError::Blocked(NOT_ELIGIBLE.into()));
@@ -998,7 +1038,7 @@ impl Inner {
         if !fresh.has_plan_scope() {
             return Err(ProviderError::Blocked(NOT_ELIGIBLE.into()));
         }
-        // Still under `refresh_lock`: a `disconnect` cannot interleave here.
+        // Still under the session lock: a `disconnect` cannot interleave here.
         self.save_session(&fresh)?;
         Ok(fresh.access_token)
     }
@@ -1015,7 +1055,7 @@ impl Inner {
         // Keep the issued client id before the one-time code is spent, but only
         // if no `disconnect` happened since this login started.
         {
-            let _guard = self.refresh_lock.lock().await;
+            let _guard = self.session.lock.lock().await;
             self.ensure_generation(generation)?;
             self.secrets
                 .set(
@@ -1055,7 +1095,7 @@ impl Inner {
         // Check and save under one lock: `disconnect` bumps the generation before
         // it deletes, so either we save first (and it deletes) or we see the bump.
         let saved = {
-            let _guard = self.refresh_lock.lock().await;
+            let _guard = self.session.lock.lock().await;
             self.ensure_generation(generation)
                 .and_then(|()| self.save_session(&session))
         };
@@ -1086,8 +1126,14 @@ impl GptAdapter {
     /// `gpt_plan_only_confirmed`: the user declares they have no purchased
     /// credits. Only then are the models `PlanIncluded`; otherwise `Unknown`.
     #[must_use]
-    pub fn new(secrets: Arc<dyn SecretStore>, gpt_plan_only_confirmed: bool) -> Self {
-        Self::with_models(secrets, default_models(), gpt_plan_only_confirmed)
+    ///
+    /// `session`: ONE `GptSessionGuard` shared by every instance in the process.
+    pub fn new(
+        secrets: Arc<dyn SecretStore>,
+        gpt_plan_only_confirmed: bool,
+        session: Arc<GptSessionGuard>,
+    ) -> Self {
+        Self::with_models(secrets, default_models(), gpt_plan_only_confirmed, session)
     }
 
     #[must_use]
@@ -1095,6 +1141,7 @@ impl GptAdapter {
         secrets: Arc<dyn SecretStore>,
         models: Vec<(String, String)>,
         gpt_plan_only_confirmed: bool,
+        session: Arc<GptSessionGuard>,
     ) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1109,10 +1156,10 @@ impl GptAdapter {
                 models,
                 opener: Arc::new(procs::open_in_browser),
                 phase: StdMutex::new(LoginPhase::Idle),
-                refresh_lock: Mutex::new(()),
+                session,
                 last_quota: StdMutex::new(None),
                 exhausted_until: StdMutex::new(None),
-                session_gen: AtomicU64::new(0),
+                exhausted_since: StdMutex::new(None),
                 plan_only_confirmed: gpt_plan_only_confirmed,
             }),
         }
@@ -1189,7 +1236,7 @@ impl ProviderAdapter for GptAdapter {
         inner.cancel_pending();
         // This login belongs to the generation current now; a `disconnect`
         // during it makes the result be discarded.
-        let generation = inner.session_gen.load(Ordering::SeqCst);
+        let generation = inner.session.generation.load(Ordering::SeqCst);
         let disc = inner.discovery().await?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
             ProviderError::Protocol("no se pudo abrir el receptor local de inicio de sesión".into())
@@ -1247,16 +1294,15 @@ impl ProviderAdapter for GptAdapter {
     async fn disconnect(&self) -> ProviderResult<()> {
         let inner = &self.inner;
         // New generation BEFORE deleting: a login finishing from now on is discarded.
-        inner.session_gen.fetch_add(1, Ordering::SeqCst);
+        inner.session.generation.fetch_add(1, Ordering::SeqCst);
         inner.cancel_pending();
-        let _guard = inner.refresh_lock.lock().await;
+        let _guard = inner.session.lock.lock().await;
         // Best effort: a damaged entry must still be erasable.
         let session = inner.load_session().ok().flatten();
         let client_id = inner.saved_client_id().ok().flatten();
         // Remove local credentials first: they must not survive a failed revoke.
         let deleted = inner.secrets.delete(ProviderId::OpenAiGpt, KEY_SESSION);
-        *lock(&inner.last_quota) = None;
-        *lock(&inner.exhausted_until) = None;
+        inner.clear_exhausted();
         // Revoke even if the local delete failed: the grant must not stay alive.
         let revoked = match (&session, &client_id) {
             (Some(session), Some(client_id)) if session.refresh_token.is_some() => {
@@ -1315,6 +1361,7 @@ impl ProviderAdapter for GptAdapter {
                 cost,
                 cost_evidence: evidence.into(),
                 is_default: i == 0,
+                output_limit: None,
             })
             .collect())
     }
@@ -1380,6 +1427,7 @@ impl ProviderAdapter for GptAdapter {
         }
         // A fresh successful answer: the plan is not exhausted any more.
         *lock(&inner.exhausted_until) = None;
+        *lock(&inner.exhausted_since) = None;
 
         let mut stream = response.bytes_stream();
         let mut parser = SseParser::default();
@@ -1446,8 +1494,13 @@ impl ProviderAdapter for GptAdapter {
     }
 
     async fn shutdown(&self) {
-        // No child process here; only stop a pending browser login.
+        // No child process here. Invalidate any login/token exchange in flight
+        // (of this or any other instance: the guard is shared), stop a pending
+        // browser login, then wait for a save/refresh already running under
+        // the lock so nothing writes after we return.
+        self.inner.session.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.cancel_pending();
+        let _ = tokio::time::timeout(Duration::from_secs(40), self.inner.session.lock.lock()).await;
     }
 }
 
@@ -1923,7 +1976,7 @@ mod tests {
     #[tokio::test]
     async fn status_models_and_no_plain_secrets() {
         let store = Arc::new(MemoryStore::new());
-        let a = GptAdapter::new(store.clone(), false);
+        let a = GptAdapter::new(store.clone(), false, GptSessionGuard::new());
         assert_eq!(a.status().await.auth, AuthState::NotConnected);
         assert_eq!(a.models().await.err(), Some(ProviderError::NotConnected));
         assert_eq!(a.quota().await.source, UsageSource::Unknown);
@@ -1947,7 +2000,7 @@ mod tests {
         let m = a.models().await.unwrap_or_default();
         assert!(!m.is_empty() && m.iter().all(|x| x.cost == CostClass::Unknown));
         assert!(m[0].cost_evidence.contains("puede consumir créditos"));
-        let declared = GptAdapter::new(store.clone(), true);
+        let declared = GptAdapter::new(store.clone(), true, GptSessionGuard::new());
         let m = declared.models().await.unwrap_or_default();
         assert!(!m.is_empty() && m.iter().all(|x| x.cost == CostClass::PlanIncluded));
         assert!(m[0].cost_evidence.contains("declarado por el usuario"));
@@ -1974,7 +2027,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_without_login_is_not_connected() {
-        let a = GptAdapter::new(Arc::new(MemoryStore::new()), false);
+        let a = GptAdapter::new(Arc::new(MemoryStore::new()), false, GptSessionGuard::new());
         let (tx, _rx) = mpsc::channel(4);
         let r = a.send(req(), tx, CancellationToken::new()).await;
         assert_eq!(r.err(), Some(ProviderError::NotConnected));
@@ -2022,13 +2075,14 @@ mod tests {
             return;
         };
         let store = Arc::new(MemoryStore::new());
-        let a = GptAdapter::new(store.clone(), false).with_http(reqwest::Client::new());
+        let a = GptAdapter::new(store.clone(), false, GptSessionGuard::new())
+            .with_http(reqwest::Client::new());
         let disc = Discovery {
             authorization_endpoint: format!("http://127.0.0.1:{port}/authorize"),
             token_endpoint: format!("http://127.0.0.1:{port}/token"),
             revocation_endpoint: None,
         };
-        let generation = a.inner.session_gen.load(Ordering::SeqCst);
+        let generation = a.inner.session.generation.load(Ordering::SeqCst);
         let inner = a.inner.clone();
         let login = tokio::spawn(async move {
             inner
@@ -2070,8 +2124,8 @@ mod tests {
         let Some(port) = token_server(body, release.clone(), received.clone()).await else {
             return;
         };
-        let a =
-            GptAdapter::new(Arc::new(MemoryStore::new()), false).with_http(reqwest::Client::new());
+        let a = GptAdapter::new(Arc::new(MemoryStore::new()), false, GptSessionGuard::new())
+            .with_http(reqwest::Client::new());
         let disc = Discovery {
             authorization_endpoint: String::new(),
             token_endpoint: format!("http://127.0.0.1:{port}/token"),
@@ -2081,7 +2135,7 @@ mod tests {
         let r = a
             .inner
             .finish_login(
-                a.inner.session_gen.load(Ordering::SeqCst),
+                a.inner.session.generation.load(Ordering::SeqCst),
                 &disc,
                 CallbackResult {
                     code: "C".into(),
@@ -2096,11 +2150,119 @@ mod tests {
         assert!(matches!(a.inner.load_session(), Ok(Some(s)) if s.access_token == "AT"));
     }
 
+    async fn login_in_flight(
+        a: &GptAdapter,
+        body: String,
+    ) -> Option<(
+        tokio::task::JoinHandle<ProviderResult<()>>,
+        Arc<tokio::sync::Notify>,
+    )> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let received = Arc::new(tokio::sync::Notify::new());
+        let port = token_server(body, release.clone(), received.clone()).await?;
+        let disc = Discovery {
+            authorization_endpoint: String::new(),
+            token_endpoint: format!("http://127.0.0.1:{port}/token"),
+            revocation_endpoint: None,
+        };
+        let generation = a.inner.session.generation.load(Ordering::SeqCst);
+        let inner = a.inner.clone();
+        let login = tokio::spawn(async move {
+            inner
+                .finish_login(
+                    generation,
+                    &disc,
+                    CallbackResult {
+                        code: "C".into(),
+                        client_id: "cid_1".into(),
+                    },
+                    "http://127.0.0.1:1/auth/callback",
+                    "V",
+                    "NO",
+                )
+                .await
+        });
+        received.notified().await;
+        Some((login, release))
+    }
+
+    fn token_body() -> String {
+        let id_token = jwt(&json!({"iss":ISSUER,"aud":"cid_1","exp":now_secs() + 600,
+            "sub":"u","nonce":"NO","email":"a@b.c"}));
+        json!({"access_token":"AT","token_type":"Bearer","expires_in":3600,
+            "refresh_token":"RT","scope":SCOPES,"id_token":id_token})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn disconnect_of_another_instance_invalidates_the_exchange() {
+        // Two adapters, ONE shared guard and ONE store.
+        let guard = GptSessionGuard::new();
+        let store = Arc::new(MemoryStore::new());
+        let a =
+            GptAdapter::new(store.clone(), false, guard.clone()).with_http(reqwest::Client::new());
+        let b = GptAdapter::new(store.clone(), false, guard);
+        let Some((login, release)) = login_in_flight(&a, token_body()).await else {
+            return;
+        };
+        let _ = b.disconnect().await;
+        release.notify_one();
+        assert!(matches!(login.await, Ok(Err(ProviderError::Cancelled))));
+        assert!(matches!(a.inner.load_session(), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn shutdown_invalidates_the_exchange_in_flight() {
+        let guard = GptSessionGuard::new();
+        let store = Arc::new(MemoryStore::new());
+        let a = GptAdapter::new(store, false, guard).with_http(reqwest::Client::new());
+        let Some((login, release)) = login_in_flight(&a, token_body()).await else {
+            return;
+        };
+        a.shutdown().await;
+        release.notify_one();
+        assert!(matches!(login.await, Ok(Err(ProviderError::Cancelled))));
+        assert!(matches!(a.inner.load_session(), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_save_in_progress() {
+        let a = GptAdapter::new(Arc::new(MemoryStore::new()), false, GptSessionGuard::new());
+        let held = a.inner.session.lock.lock().await;
+        let inner = a.inner.clone();
+        let adapter = GptAdapter { inner };
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = done.clone();
+        let t = tokio::spawn(async move {
+            adapter.shutdown().await;
+            d.store(true, Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "no debe volver con el cerrojo tomado"
+        );
+        drop(held);
+        let _ = t.await;
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn exhaustion_without_reset_expires_after_15_minutes() {
+        let a = GptAdapter::new(Arc::new(MemoryStore::new()), true, GptSessionGuard::new());
+        a.inner.mark_exhausted(None);
+        assert!(a.quota().await.exhausted);
+        *lock(&a.inner.exhausted_since) = Some(now_secs() - UNKNOWN_RESET_TTL_SECS - 1);
+        let q = a.quota().await;
+        assert!(!q.exhausted && q.source == UsageSource::Unknown);
+        assert!(lock(&a.inner.exhausted_since).is_none());
+    }
+
     // ---- exhausted plan with reset (#14)
 
     #[tokio::test]
     async fn exhausted_plan_blocks_until_reset_then_clears() {
-        let a = GptAdapter::new(Arc::new(MemoryStore::new()), true);
+        let a = GptAdapter::new(Arc::new(MemoryStore::new()), true, GptSessionGuard::new());
         let until = now_secs() + 3_600;
         a.inner.mark_exhausted(Some(until));
         let q = a.quota().await;

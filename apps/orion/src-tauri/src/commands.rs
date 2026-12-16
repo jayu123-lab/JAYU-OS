@@ -479,8 +479,10 @@ pub async fn send_message(
         council.as_ref(),
     )?;
     let state: Arc<AppState> = Arc::clone(&state);
-    let orch = state.orchestrator()?;
+    // Slot FIRST, then the orchestrator: a declaration or personality change
+    // (which takes the slot) cannot slip in between and leave a stale one.
     let slot = state.begin_request().ok_or_else(UiError::busy)?;
+    let orch = state.orchestrator()?;
     let request_id = slot.id.clone();
     let token = slot.token.clone();
     let emit: Emit = {

@@ -47,7 +47,7 @@ function bindWindow() {
 function bindStatic() {
   const modeSel = $('mode-select');
   for (const m of MODES) modeSel.appendChild(option(m.id, m.name));
-  modeSel.addEventListener('change', () => { state.mode = modeSel.value; renderMessages(); });
+  modeSel.addEventListener('change', () => { state.mode = modeSel.value; renderMessages(); renderTop(); });
   // Elegir proveedor o modelo es siempre una acción expresa del usuario; ORION nunca lo cambia solo.
   $('provider-select').addEventListener('change', (e) => guard(async () => {
     state.provider = e.target.value;

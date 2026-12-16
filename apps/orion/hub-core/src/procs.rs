@@ -34,8 +34,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 // race of the old design). `spawn_managed` refuses to start anything when the
 // current process is not in that job, and checks the child afterwards.
 //
-// The job also has `BREAKAWAY_OK`, only so `open_in_browser` can start the
-// user's browser outside it (a browser must not die when ORION exits).
+// The job has NO `BREAKAWAY_OK`: nothing can leave it. `open_in_browser`
+// does not need to: it asks the user's shell (`explorer.exe <url>`) to open the
+// URL, so the browser is started by the shell and never joins the job.
 
 #[cfg(windows)]
 mod job {
@@ -44,7 +45,7 @@ mod job {
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
@@ -76,8 +77,7 @@ mod job {
         unsafe {
             let job = Job(CreateJobObjectW(None, PCWSTR::null())?);
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
                 job.0,
                 JobObjectExtendedLimitInformation,
@@ -116,6 +116,19 @@ mod job {
         // The job handle is explicit (a NULL job would match ANY job).
         let ok = unsafe { IsProcessInJob(process, Some(job.0), &mut result) };
         ok.is_ok() && result.as_bool()
+    }
+
+    /// Test helper: is the process with this PID in ORION's job?
+    #[cfg(test)]
+    pub fn pid_in_job(pid: u32) -> Option<bool> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: plain Win32 calls; the handle is closed below.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let r = process_in_job(h);
+            let _ = CloseHandle(h);
+            Some(r)
+        }
     }
 
     pub fn current_process_in_job() -> bool {
@@ -193,9 +206,16 @@ impl ManagedChild {
     /// Kills the process AND its descendants, and waits for it. Safe to call
     /// twice. Launcher shims (npm, Chocolatey...) start the real program as a
     /// child, so killing only the shim would leave the real one running.
-    pub async fn kill(&mut self) {
+    ///
+    /// # Errors
+    /// The tree kill (`taskkill /T /F`) did not succeed, or the process is
+    /// still there afterwards. The direct child is always attacked too.
+    pub async fn kill(&mut self) -> std::io::Result<()> {
+        let Some(pid) = self.child.id() else {
+            return Ok(()); // already reaped
+        };
         #[cfg(windows)]
-        if let Some(pid) = self.child.id() {
+        let tree_error: Option<String> = {
             // The tree must be walked while the parent still exists.
             // (Not `run_capture`: that would call `kill` again.)
             let mut cmd = Command::new("taskkill");
@@ -205,11 +225,36 @@ impl ManagedChild {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
-            if let Ok(mut killer) = cmd.spawn() {
-                let _ = tokio::time::timeout(Duration::from_secs(8), killer.wait()).await;
+            match cmd.spawn() {
+                Ok(mut killer) => {
+                    match tokio::time::timeout(Duration::from_secs(8), killer.wait()).await {
+                        Ok(Ok(status)) if status.success() => None,
+                        Ok(Ok(status)) => Some(format!(
+                            "taskkill terminó con código {}",
+                            status.code().map_or_else(|| "?".into(), |c| c.to_string())
+                        )),
+                        Ok(Err(e)) => Some(format!("taskkill falló: {e}")),
+                        Err(_) => Some("taskkill no terminó a tiempo".into()),
+                    }
+                }
+                Err(e) => Some(format!("no se pudo lanzar taskkill: {e}")),
             }
+        };
+        #[cfg(not(windows))]
+        let tree_error: Option<String> = None;
+        // Always attack the direct child as well; `kill` waits for it.
+        let direct = self.child.kill().await;
+        let gone = matches!(self.child.try_wait(), Ok(Some(_)));
+        match (tree_error, direct, gone) {
+            (None, Ok(()), true) => Ok(()),
+            (Some(why), _, _) => Err(std::io::Error::other(format!(
+                "no se pudo terminar el árbol de procesos {pid}: {why}"
+            ))),
+            (None, Err(e), _) => Err(e),
+            (None, Ok(()), false) => Err(std::io::Error::other(format!(
+                "el proceso {pid} sigue vivo tras matarlo"
+            ))),
         }
-        let _ = self.child.kill().await;
     }
 }
 
@@ -363,7 +408,7 @@ pub async fn run_capture(cmd: Command, timeout: Duration) -> Option<Captured> {
     };
     let result = tokio::time::timeout(timeout, run).await.ok().flatten();
     if result.is_none() {
-        child.kill().await;
+        let _ = child.kill().await; // nothing to report to: the call already failed
     }
     result
 }
@@ -453,34 +498,34 @@ pub fn find_executable(names: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf
 
 /// Opens an `http(s)` URL in the default browser. Other schemes are refused.
 ///
+/// On Windows the URL is handed to the user's shell (`explorer.exe <url>`, no
+/// cmd, no PowerShell): the browser is started by the shell, not by ORION, so
+/// it is NOT in ORION's kill-on-close job and survives ORION.
+///
 /// # Errors
-/// Fails if the scheme is not http/https or the opener cannot be started.
+/// Fails if the URL is not a valid http/https URL or the opener cannot start.
 pub fn open_in_browser(url: &str) -> std::io::Result<()> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "solo se abren URLs http(s)",
-        ));
+    let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_owned());
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid("URL no válida"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(invalid("solo se abren URLs http(s)"));
     }
+    // The normalized form: percent-encoded, no spaces, quotes or control chars.
+    let url = parsed.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // The browser must outlive ORION, so it leaves ORION's kill-on-close
-        // job (`BREAKAWAY_OK`). If the OS refuses breakaway, start it normally.
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let start = |flags: u32| {
-            // No shell: the URL goes as a single argument (like the official devkit).
-            std::process::Command::new("rundll32")
-                .arg("url.dll,FileProtocolHandler")
-                .arg(url)
-                .creation_flags(flags)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map(|_| ())
-        };
-        start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(CREATE_NO_WINDOW))
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| std::io::Error::other("SystemRoot no definido"))?;
+        let explorer = PathBuf::from(root).join("explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(not(windows))]
     {
@@ -606,7 +651,7 @@ mod tests {
         };
         assert!(child.in_job(), "el hijo no entró en el Job Object");
         assert!(child.id().is_some());
-        child.kill().await;
+        assert!(child.kill().await.is_ok());
     }
 
     #[cfg(windows)]
@@ -622,5 +667,105 @@ mod tests {
     #[test]
     fn find_executable_missing() {
         assert!(find_executable(&["definitivamente-no-existe-orion-xyz"], &[]).is_none());
+    }
+
+    // ---- live check (manual): the browser opened by `open_in_browser` must NOT
+    // be in ORION's job and must survive the opener. Run with:
+    //   cargo test -p orion-hub-core --lib live_browser -- --ignored --nocapture
+    // It opens your default browser on http://127.0.0.1:<port>/orion-test.
+
+    #[cfg(windows)]
+    fn netstat_pid(client_port: u16, server_port: u16) -> Option<u32> {
+        let out = std::process::Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let local = format!("127.0.0.1:{client_port}");
+        let remote = format!("127.0.0.1:{server_port}");
+        text.lines().find_map(|l| {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            (c.len() >= 5 && c[1] == local && c[2] == remote)
+                .then(|| c[4].parse::<u32>().ok())
+                .flatten()
+        })
+    }
+
+    /// Child half: joins the job, opens the browser, reports the browser PID.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "abre el navegador; se lanza desde live_browser_survives_the_job"]
+    async fn live_browser_child() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if std::env::var_os("ORION_LIVE_BROWSER_CHILD").is_none() {
+            return;
+        }
+        adopt_current_process_into_job().unwrap_or_else(|e| panic!("adopt: {e}"));
+        assert!(job::current_process_in_job());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let url = format!("http://127.0.0.1:{port}/orion-test");
+        open_in_browser(&url).unwrap_or_else(|e| panic!("open: {e}"));
+        let accepted = tokio::time::timeout(Duration::from_secs(40), listener.accept()).await;
+        let Ok(Ok((mut stream, peer))) = accepted else {
+            println!("RESULT no_connection");
+            return;
+        };
+        let pid = netstat_pid(peer.port(), port);
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let body = "<h1>ORION test</h1><p>Puedes cerrar esta pestana.</p>";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        match pid {
+            Some(pid) => println!("RESULT pid={pid} in_job={:?}", job::pid_in_job(pid)),
+            None => println!("RESULT pid_unknown"),
+        }
+        // Let the job close on exit (kill-on-close), like a crashed ORION.
+    }
+
+    /// Parent half: runs the child, then checks the browser outlived it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "abre el navegador del usuario; ejecutar a mano"]
+    fn live_browser_survives_the_job() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("exe: {e}"));
+        let out = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "procs::tests::live_browser_child",
+                "--nocapture",
+            ])
+            .env("ORION_LIVE_BROWSER_CHILD", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("child: {e}"));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        println!("{text}");
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("RESULT"))
+            .unwrap_or_else(|| panic!("sin RESULT"));
+        println!("{line}");
+        let pid: u32 = line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("pid="))
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| panic!("no se identificó el navegador: {line}"));
+        assert!(
+            line.contains("in_job=Some(false)"),
+            "el navegador está en el job: {line}"
+        );
+        // The opener (child) has exited and its job is closed: the browser lives.
+        std::thread::sleep(Duration::from_secs(2));
+        let alive = job::pid_in_job(pid).is_some();
+        assert!(alive, "el navegador {pid} murió con el job");
+        println!("BROWSER pid={pid} sigue vivo tras cerrar el proceso que lo abrió");
     }
 }

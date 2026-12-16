@@ -67,6 +67,12 @@ pub struct ModelInfo {
     /// reported by OpenCode", shown next to the model.
     pub cost_evidence: String,
     pub is_default: bool,
+    /// Largest answer the model can produce, in tokens, ONLY for providers that
+    /// cannot enforce `ChatRequest::max_output_tokens` (OpenCode). The
+    /// orchestrator reserves this much instead of the requested cap. `None`
+    /// when the adapter enforces the cap itself.
+    #[serde(default)]
+    pub output_limit: Option<u64>,
 }
 
 /// Where a usage or quota figure came from. The UI labels each one.

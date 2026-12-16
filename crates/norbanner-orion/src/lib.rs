@@ -197,6 +197,18 @@ fn unescape_plain(stored: &str) -> String {
         .to_string()
 }
 
+/// Whether `stored` (`enc1:` + hex) is a value this cipher can open.
+fn opens_with(cipher: &dyn Cipher, stored: &str) -> bool {
+    stored
+        .strip_prefix(SEALED_PREFIX)
+        .and_then(hex_decode)
+        .is_some_and(|bytes| {
+            cipher
+                .open(&bytes)
+                .is_ok_and(|plain| String::from_utf8(plain).is_ok())
+        })
+}
+
 fn seal_with(cipher: &dyn Cipher, plain: &str) -> Result<String> {
     let sealed = cipher.seal(plain.as_bytes()).map_err(Error::Crypto)?;
     Ok(format!("{SEALED_PREFIX}{}", hex_encode(&sealed)))
@@ -569,7 +581,6 @@ impl Memory {
             "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL;",
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let mut migrated = false;
         {
             // Schema and data migration are one transaction: all or nothing.
             let tx = conn.unchecked_transaction()?;
@@ -584,10 +595,17 @@ impl Memory {
                 other => return Err(Error::Unknown(format!("schema version {other}"))),
             }
             tx.execute_batch(META_TABLE)?;
-            let encrypted: bool = tx
-                .query_row("SELECT 1 FROM meta WHERE key = 'encrypted'", [], |_| Ok(()))
-                .optional()?
-                .is_some();
+            let has_meta = |key: &str| -> Result<bool> {
+                Ok(tx
+                    .query_row("SELECT 1 FROM meta WHERE key = ?1", [key], |_| Ok(()))
+                    .optional()?
+                    .is_some())
+            };
+            let encrypted = has_meta("encrypted")?;
+            // Without the mark, stored values are literal: earlier versions
+            // wrote them with no escape.
+            let escaped = has_meta("escape_version")? || version == 0;
+            let mut migrated = false;
             match (&cipher, encrypted) {
                 (None, true) => {
                     return Err(Error::Crypto(
@@ -595,25 +613,25 @@ impl Memory {
                     ));
                 }
                 (None, false) => {
-                    // Files from schema 1 stored texts as they came: protect
-                    // the ones that look like a sealed or escaped value.
-                    if version == 1 {
+                    if !escaped {
+                        // Escape the literals that look like a sealed or escaped value.
                         migrated = rewrite_sensitive(&tx, &|text| Ok(escape_plain(text)))? > 0;
                     }
                 }
                 (Some(_), true) => {}
                 (Some(cipher), false) => {
                     migrated = rewrite_sensitive(&tx, &|stored| {
-                        if version != 1 && stored.starts_with(SEALED_PREFIX) {
-                            // Already sealed by an earlier version of this code.
+                        if stored.starts_with(SEALED_PREFIX) && opens_with(cipher.as_ref(), stored)
+                        {
+                            // Verifiably sealed by an earlier run of this code.
                             return Ok(stored.to_string());
                         }
-                        let plain = if version == 1 {
-                            stored.to_string()
+                        if escaped {
+                            seal_with(cipher.as_ref(), &unescape_plain(stored))
                         } else {
-                            unescape_plain(stored)
-                        };
-                        seal_with(cipher.as_ref(), &plain)
+                            // Literal text from a version without escape.
+                            seal_with(cipher.as_ref(), stored)
+                        }
                     })? > 0;
                     tx.execute(
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('encrypted', '1')",
@@ -621,12 +639,39 @@ impl Memory {
                     )?;
                 }
             }
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('escape_version', '1')",
+                [],
+            )?;
+            if migrated {
+                // Pending until the old clear text is scrubbed from the file.
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('scrub_pending', '1')",
+                    [],
+                )?;
+            }
             tx.commit()?;
         }
-        if migrated {
-            // Drop the old clear text from free pages and from the WAL.
-            let _ = conn.execute_batch("VACUUM;");
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        // Drop the old clear text from free pages and from the WAL. The
+        // migration is already committed; if this fails the error says so and
+        // the next open tries again (`scrub_pending`).
+        let pending = conn
+            .query_row("SELECT 1 FROM meta WHERE key = 'scrub_pending'", [], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        if pending {
+            let scrub = conn
+                .execute_batch("VACUUM;")
+                .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+            if let Err(error) = scrub {
+                return Err(Error::Crypto(format!(
+                    "the migration was saved but cleaning the old clear text failed ({error}); \
+                     traces may remain in the file and the cleanup will be retried on the next open"
+                )));
+            }
+            conn.execute("DELETE FROM meta WHERE key = 'scrub_pending'", [])?;
         }
         Ok(Self { conn, cipher })
     }
@@ -2126,6 +2171,59 @@ mod tests {
         );
         drop(memory);
         assert!(matches!(Memory::open(&path), Err(Error::Crypto(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn literals_from_an_older_file_survive_migration() {
+        let build = |name: &str| {
+            let path = temp_path(name);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 INSERT INTO conversations (id, title, shared_with_providers, created)
+                   VALUES (1, 'c', 1, 1);
+                 INSERT INTO messages (conversation_id, role, origin, content, created)
+                   VALUES (1, 'user', 'user', 'raw1:abc', 1),
+                          (1, 'user', 'user', 'enc1:zz', 2),
+                          (1, 'user', 'user', 'normal', 3);",
+            )
+            .unwrap();
+            path
+        };
+        let expected = ["raw1:abc", "enc1:zz", "normal"];
+        let path = build("literal-cipher");
+        let memory = Memory::open_with_cipher(&path, TestCipher::boxed()).unwrap();
+        let texts: Vec<_> = memory
+            .messages(1)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(texts, expected);
+        drop(memory);
+        let memory = Memory::open_with_cipher(&path, TestCipher::boxed()).unwrap();
+        let texts: Vec<_> = memory
+            .messages(1)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(texts, expected);
+        drop(memory);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = build("literal-plain");
+        let memory = Memory::open(&path).unwrap();
+        let texts: Vec<_> = memory
+            .messages(1)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(texts, expected);
+        drop(memory);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
