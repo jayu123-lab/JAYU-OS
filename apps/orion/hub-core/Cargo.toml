@@ -1,0 +1,35 @@
+[package]
+name = "orion-hub-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ORION AI HUB core: provider adapters, cost guard, consent, coordination"
+
+[lints]
+workspace = true
+
+[features]
+# Simulated providers for tests. Never enabled in the shipped app.
+mocks = []
+
+[dependencies]
+norbanner-orion = { path = "../../../crates/norbanner-orion" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+chacha20poly1305 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

@@ -1,0 +1,38 @@
+[package]
+name = "jayu-orion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JAYU ORION AI HUB: independent desktop app (Tauri 2)"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[[bin]]
+name = "jayu-orion"
+path = "src/main.rs"
+
+[dependencies]
+orion-hub-core = { path = "../hub-core" }
+norbanner-orion = { path = "../../../crates/norbanner-orion" }
+tauri = { version = "2", features = [] }
+# A second launch focuses the open window instead of opening another one.
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+
+[dev-dependencies]
+# Simulated providers for the event tests only; never part of the shipped app.
+orion-hub-core = { path = "../hub-core", features = ["mocks"] }
+
+[features]
+# Serve the bundled front end. On by default so a plain `cargo build --release`
+# yields a working app.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

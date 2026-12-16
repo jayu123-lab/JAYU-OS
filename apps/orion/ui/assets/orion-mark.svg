@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ORION">
+  <defs>
+    <radialGradient id="g" cx="38%" cy="32%" r="70%">
+      <stop offset="0" stop-color="#d9ccff"/>
+      <stop offset="0.5" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#2a1660"/>
+    </radialGradient>
+  </defs>
+  <circle cx="32" cy="32" r="14" fill="url(#g)"/>
+  <ellipse cx="32" cy="32" rx="28" ry="10" fill="none" stroke="#a78bfa" stroke-width="2" transform="rotate(-24 32 32)" opacity="0.85"/>
+  <circle cx="55" cy="22" r="3" fill="#e9e7f5"/>
+</svg>

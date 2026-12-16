@@ -1,0 +1,20 @@
+# ORION AI HUB: a separate Cargo workspace on purpose. It is NOT a member of the
+# JAYU OS workspace, so nothing here can break the desktop's build, tests or
+# installer, and JAYU OS keeps working if this folder disappears.
+[workspace]
+resolver = "3"
+members = ["hub-core", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

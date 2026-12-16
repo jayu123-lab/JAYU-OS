@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ORION AI HUB</title>
+  <link rel="stylesheet" href="css/orion.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <img src="assets/orion-mark.svg" alt="" width="20" height="20" data-tauri-drag-region>
+      <span data-tauri-drag-region>ORION AI HUB</span>
+    </div>
+    <div class="win-controls">
+      <button id="win-min" class="win-btn" aria-label="Minimizar">&#8211;</button>
+      <button id="win-max" class="win-btn" aria-label="Maximizar">&#9633;</button>
+      <button id="win-close" class="win-btn close" aria-label="Cerrar">&#10005;</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <div class="layout" id="layout">
+    <aside class="sidebar glass" aria-label="Proyectos y conversaciones">
+      <section>
+        <h2>Proyecto</h2>
+        <div class="row">
+          <select id="project-select" aria-label="Proyecto"></select>
+          <button id="project-new" class="icon-btn" aria-label="Crear proyecto" title="Crear proyecto">+</button>
+        </div>
+      </section>
+      <section class="grow col">
+        <div class="row"><h2 class="grow">Conversaciones</h2>
+          <button id="conv-new" class="icon-btn" aria-label="Nueva conversación" title="Nueva conversación">+</button></div>
+        <ul id="conv-list" class="conv-list"></ul>
+      </section>
+      <button id="open-settings" class="btn">Configuración</button>
+    </aside>
+
+    <main class="center">
+      <div class="topbar glass">
+        <label>Modo <select id="mode-select"></select></label>
+        <label>Proveedor <select id="provider-select"></select></label>
+        <span id="provider-dot" class="dot off" title="Estado del proveedor"></span>
+        <label>Modelo <select id="model-select"></select></label>
+        <span id="active-provider" class="chip"></span>
+        <span class="grow"></span>
+        <button id="toggle-context" class="btn ghost" aria-expanded="true">Contexto</button>
+      </div>
+
+      <div class="stage">
+        <div id="sphere" class="sphere" data-state="idle" role="img" aria-label="Esfera ORION">
+          <svg viewBox="0 0 200 200" aria-hidden="true">
+            <defs>
+              <radialGradient id="sg" cx="36%" cy="30%" r="75%">
+                <stop offset="0" stop-color="#efe8ff"/>
+                <stop offset="0.35" stop-color="#a78bfa"/>
+                <stop offset="0.75" stop-color="#5b2fc9"/>
+                <stop offset="1" stop-color="#1b0f45"/>
+              </radialGradient>
+            </defs>
+            <circle class="halo" cx="100" cy="100" r="86"/>
+            <g id="sphere-core" class="core"><circle cx="100" cy="100" r="52" fill="url(#sg)"/></g>
+            <circle class="orbit" cx="100" cy="100" r="74" fill="none" stroke-width="2.5" stroke-dasharray="70 400" stroke-linecap="round"/>
+            <ellipse class="ring" cx="100" cy="100" rx="90" ry="28" fill="none" stroke-width="1.2"/>
+          </svg>
+        </div>
+        <div id="sphere-label" class="sphere-label">En reposo</div>
+      </div>
+
+      <div id="messages" class="messages" aria-live="polite"></div>
+
+      <form id="composer" class="composer glass" autocomplete="off">
+        <textarea id="input" rows="2" placeholder="Escribe a ORION… (Enter envía, Shift+Enter salto de línea)" aria-label="Mensaje"></textarea>
+        <button id="send" type="submit" class="btn primary">Enviar</button>
+      </form>
+    </main>
+
+    <aside id="context-panel" class="context glass" aria-label="Contexto y consentimiento">
+      <h2>Contexto y consentimiento</h2>
+      <p class="note">Por defecto no se comparte nada de esta conversación con los proveedores. Si lo activas, el historial de esta conversación se envía como contexto solo a los proveedores marcados.</p>
+      <label class="row"><input type="checkbox" id="share-toggle"> <span>Compartir con proveedores</span></label>
+      <div id="consent-list" class="col"></div>
+      <p id="consent-note" class="note"></p>
+    </aside>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+</body>
+</html>
