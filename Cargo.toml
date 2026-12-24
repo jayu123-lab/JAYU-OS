@@ -18,6 +18,7 @@ norbanner-config = { path = "crates/norbanner-config" }
 norbanner-core = { path = "crates/norbanner-core" }
 norbanner-shell = { path = "crates/norbanner-shell" }
 norbanner-theme = { path = "crates/norbanner-theme" }
+norbanner-update = { path = "crates/norbanner-update" }
 
 [workspace.lints.clippy]
 perf = { level = "deny", priority = -1 }

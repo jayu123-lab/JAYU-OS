@@ -100,7 +100,7 @@
   "dashboardHint": "Sort du bord haut : horloge, calendrier, ressources et médias.",
   "dashboardSize": "Taille",
   "lyricsIsland": "Îlot des paroles",
-  "lyricsIslandHint": "Affiche en haut les paroles synchronisées du morceau en cours, sur le bureau. Dans cette version, les paroles ne sont pas recherchées en ligne : l'îlot reste vide.",
+  "lyricsIslandHint": "Affiche en haut les paroles synchronisées du morceau en cours, sur le bureau. Les paroles ne sont cherchées en ligne (LRCLIB) qu'avec ton autorisation ; jusque-là, l'îlot reste vide.",
   "lyricsAnimation": "Animation des paroles",
   "mediaStyle": "Style de la musique",
   "mediaFront": "Pochette",
@@ -177,12 +177,9 @@
   "saveError": "Enregistrement impossible : {error}",
   "reset": "Tout réinitialiser",
   "wallpaperNames": [
-    "Surfeur spatial",
-    "Vallée en fleurs",
-    "Sanctuaire pourpre",
-    "Coucher néon",
-    "Nuages roses",
-    "Île céleste"
+    "Galaxie pourpre",
+    "Royaume volcanique",
+    "Sanctuaire de la jungle"
   ],
   "barLogo": "Logo",
   "barLogoHint": "Affiché en haut de la barre ; un PNG sans fond rend mieux.",
@@ -239,5 +236,11 @@
   "performanceBalanced": "Équilibré",
   "performanceVisual": "Visuel",
   "neonFrame": "Cadre néon",
-  "neonFrameHint": "Une lumière douce autour des fenêtres, aux couleurs de la pochette en cours, au rythme de la musique."
+  "neonFrameHint": "Une lumière douce autour des fenêtres, aux couleurs de la pochette en cours, au rythme de la musique.",
+  "lyricsOnline": "Chercher les paroles en ligne",
+  "lyricsOnlineHint": "Les paroles viennent de LRCLIB. Rien n'est envoyé tant que tu ne l'actives pas. Ensuite, seuls le titre, l'artiste, l'album et la durée du morceau sont envoyés, uniquement pendant que l'îlot des paroles est affiché.",
+  "weatherCity": "Ville",
+  "weatherCityHint": "La ville du panneau météo, recherchée sur Open-Meteo. Málaga jusqu'à ce que tu la changes.",
+  "useFahrenheit": "Utiliser les degrés Fahrenheit",
+  "weatherCard": "Météo"
 }

@@ -32,7 +32,7 @@ public static class JAYU OSMeasure {
 '@
 
 if (-not (Test-Path $Exe)) { throw "No existe $Exe. Compila antes: cargo build --release -p norbanner" }
-if (Get-Process norbanner -ErrorAction SilentlyContinue) { throw 'Ya hay un dock en marcha: ciérralo con `norbanner --quit`.' }
+if (Get-Process jayu-os -ErrorAction SilentlyContinue) { throw 'Ya hay un dock en marcha: ciérralo con `jayu-os --quit`.' }
 
 $clock = [Diagnostics.Stopwatch]::StartNew()
 Start-Process $Exe -WindowStyle Hidden | Out-Null

@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updater;
 mod wallpapers;
 
 use std::{
@@ -15,14 +16,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
-    time::Duration,
 };
 
 use norbanner_config::Config;
 use norbanner_shell::{autostart, launcher, shell_link};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
-use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// The shell is installed next to this app.
 fn shell_exe() -> io::Result<PathBuf> {
@@ -181,29 +180,22 @@ async fn set_autostart(enabled: bool) -> Result<(), String> {
 
 /// The update found by the last check, kept until the user installs it.
 #[derive(Default)]
-struct PendingUpdate(Mutex<Option<Update>>);
+struct PendingUpdate(Mutex<Option<updater::Release>>);
 
-/// Asks GitHub Releases for a newer version; returns it, if any. Only runs
-/// while Settings is open: the shell itself never touches the network.
+/// Asks the JAYU OS repository for a newer version, verified; returns it, if
+/// any. Only runs while Settings is open or when the shell asks for it. An
+/// unreachable or unverifiable repository is an error, never "up to date".
 #[tauri::command]
-async fn check_update(
-    app: tauri::AppHandle,
-    pending: State<'_, PendingUpdate>,
-) -> Result<Option<UpdateInfo>, String> {
-    if !UPDATER_ENABLED {
-        return Ok(None);
-    }
-    let update = app
-        .updater()
-        .map_err(|error| error.to_string())?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-    let info = update.as_ref().map(|update| UpdateInfo {
-        version: update.version.clone(),
-        notes: update.body.clone().filter(|notes| is_release_page(notes)),
+async fn check_update(pending: State<'_, PendingUpdate>) -> Result<Option<UpdateInfo>, String> {
+    let found =
+        tauri::async_runtime::spawn_blocking(|| updater::find_update(env!("CARGO_PKG_VERSION")))
+            .await
+            .map_err(|error| error.to_string())??;
+    let info = found.as_ref().map(|release| UpdateInfo {
+        version: release.manifest.version.clone(),
+        notes: Some(format!("{RELEASES}tag/v{}", release.manifest.version)),
     });
-    *pending.0.lock().map_err(|error| error.to_string())? = update;
+    *pending.0.lock().map_err(|error| error.to_string())? = found;
     Ok(info)
 }
 
@@ -211,7 +203,7 @@ async fn check_update(
 #[derive(Serialize)]
 struct UpdateInfo {
     version: String,
-    /// The release page, when the manifest points at one.
+    /// The release page of that version, on this repository only.
     notes: Option<String>,
 }
 
@@ -222,10 +214,9 @@ struct Progress {
     total: Option<u64>,
 }
 
-const RELEASES: &str = "https://github.com/OWNER/JAYU-OS/releases/";
+/// The only page a link from the window may open: this repository's releases.
+const RELEASES: &str = "https://github.com/jayu123-lab/JAYU-OS/releases/";
 
-/// The update manifest is not signed (only the installer is), so the only
-/// link it may open is a release page of this repository.
 fn is_release_page(url: &str) -> bool {
     url.starts_with(RELEASES) && !url.contains(char::is_whitespace)
 }
@@ -251,7 +242,7 @@ fn edit_desktop() -> Result<(), String> {
 #[tauri::command]
 async fn open_repository() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
-        launcher::open("https://github.com/OWNER/JAYU-OS").map_err(|error| error.to_string())
+        launcher::open("https://github.com/jayu123-lab/JAYU-OS").map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -379,103 +370,109 @@ async fn logo_preview(path: String) -> Option<String> {
     .flatten()
 }
 
-/// Downloads the signed installer and runs it; the installer stops the shell,
-/// replaces both apps and starts the shell again. This process exits.
+/// Downloads the verified installer and installs it, keeping the user's
+/// data; the window shows the progress. This process then exits, and the
+/// shell is started again if the installer did not start it.
 #[tauri::command]
 async fn install_update(
     app: tauri::AppHandle,
     pending: State<'_, PendingUpdate>,
 ) -> Result<(), String> {
-    if !UPDATER_ENABLED {
-        return Err("las actualizaciones no están disponibles en esta versión".into());
-    }
     // Cloned, not taken: if the download fails the user can try again.
-    let update = pending
+    let release = pending
         .0
         .lock()
         .map_err(|error| error.to_string())?
         .clone()
         .ok_or("no hay ninguna actualización pendiente")?;
-    let mut downloaded = 0u64;
-    update
-        .download_and_install(
-            |chunk, total| {
-                downloaded += chunk as u64;
-                let _ = app.emit("update-progress", Progress { downloaded, total });
+    let progress_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_install(
+            &release,
+            |downloaded, total| {
+                let _ = progress_app.emit("update-progress", Progress { downloaded, total });
             },
             || {},
         )
-        .await
-        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    start_shell_if_stopped();
+    app.exit(0);
+    Ok(())
+}
+
+/// Starts the shell unless it is already running (the installer may have
+/// started it already).
+fn start_shell_if_stopped() {
+    if !shell_link::is_running()
+        && let Err(error) = shell_exe().and_then(|shell| Command::new(shell).spawn())
+    {
+        eprintln!("norbanner-settings: could not start the shell: {error}");
+    }
 }
 
 /// The argument the shell starts this app with for a background update.
-/// Off until JAYU OS has its own signing keys and release channel (see
-/// docs/UPDATES.md). While false, nothing calls the updater and nothing is
-/// fetched or installed.
-const UPDATER_ENABLED: bool = false;
 const UPDATE_ARG: &str = "--update";
 /// "Update now" in the shell's bubble.
 const INSTALL_ARG: &str = "--install-update";
 
-/// "Update now" from the shell's bubble: downloads and installs the newer
-/// version at once, telling the bubble how far it got. The installer stops
-/// and restarts the shell, whose bubble then says it was updated.
+/// Tells the shell's bubble how the update is going.
+fn tell_shell(what: &str) {
+    let _ = shell_link::send(&format!("update {what}"));
+}
+
+/// "Update now" from the shell's bubble: downloads, verifies and installs the
+/// newer version, telling the bubble how far it got. The bubble then says
+/// whether it was updated or failed.
 async fn install_now(app: AppHandle) {
-    if !UPDATER_ENABLED {
-        app.exit(0);
-        return;
-    }
-    let tell = |what: &str| {
-        let _ = shell_link::send(&format!("update {what}"));
-    };
-    let found = match app
-        .updater_builder()
-        .timeout(Duration::from_secs(60))
-        .restart_after_install(false)
-        .build()
-    {
-        Ok(updater) => updater.check().await.ok().flatten(),
-        Err(_) => None,
-    };
-    match found {
-        Some(update) => {
-            let mut got: u64 = 0;
-            let mut shown = -1_i64;
-            let result = update
-                .download_and_install(
-                    |chunk, total| {
-                        got += chunk as u64;
-                        if let Some(total) = total.filter(|&total| total > 0) {
-                            let percent = (got * 100 / total) as i64;
-                            if percent != shown {
-                                shown = percent;
-                                tell(&format!("progress {:.2}", got as f64 / total as f64));
-                            }
-                        }
-                    },
-                    || tell("installing"),
-                )
-                .await;
-            if let Err(error) = result {
-                eprintln!("norbanner-settings: actualización: {error}");
-                tell("failed");
-            }
+    let found =
+        tauri::async_runtime::spawn_blocking(|| updater::find_update(env!("CARGO_PKG_VERSION")))
+            .await;
+    let release = match found {
+        Ok(Ok(Some(release))) => release,
+        _ => {
+            tell_shell("failed");
+            app.exit(0);
+            return;
         }
-        None => tell("failed"),
+    };
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        let mut shown = -1_i64;
+        updater::download_and_install(
+            &release,
+            |downloaded, total| {
+                if let Some(total) = total.filter(|&total| total > 0) {
+                    let percent = (downloaded * 100 / total) as i64;
+                    if percent != shown {
+                        shown = percent;
+                        tell_shell(&format!("progress {:.2}", downloaded as f64 / total as f64));
+                    }
+                }
+            },
+            || tell_shell("installing"),
+        )
+    })
+    .await;
+    match installed {
+        Ok(Ok(())) => start_shell_if_stopped(),
+        Ok(Err(error)) => {
+            eprintln!("norbanner-settings: actualización: {error}");
+            tell_shell("failed");
+        }
+        Err(error) => {
+            eprintln!("norbanner-settings: actualización: {error}");
+            tell_shell("failed");
+        }
     }
     app.exit(0);
 }
 
-/// Checks for a newer version. With automatic updates on, installs it
-/// without asking; the installer stops and restarts the shell. Otherwise
-/// tells the shell, whose bubble offers to install it here. Exits when
-/// there is nothing to do or anything fails: the next try is tomorrow.
+/// Checks for a newer version in the background. With automatic updates on,
+/// installs it without asking; otherwise tells the shell, whose bubble offers
+/// to install it. Exits when there is nothing to do or anything fails: the
+/// next try is tomorrow.
 async fn update_in_background(app: AppHandle) {
-    if !UPDATER_ENABLED {
-        app.exit(0);
-        return;
-    }
     let config = match get_config() {
         Ok(config) => config,
         Err(error) => {
@@ -484,28 +481,33 @@ async fn update_in_background(app: AppHandle) {
             return;
         }
     };
-    let found = match app.updater_builder().timeout(Duration::from_secs(60)) {
-        // The installer starts the shell again; this app need not come back.
-        builder if config.general.check_updates => {
-            match builder.restart_after_install(false).build() {
-                Ok(updater) => updater.check().await.ok().flatten(),
-                Err(_) => None,
-            }
-        }
-        _ => None,
+    let found = if config.general.check_updates {
+        tauri::async_runtime::spawn_blocking(|| updater::find_update(env!("CARGO_PKG_VERSION")))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
     };
     // Opening Settings meanwhile lands in this process (single instance):
     // then it stays as the user's Settings, which shows the update itself,
     // and installing must not close it under them.
     let window_opened = || app.get_webview_window("main").is_some();
     match found.filter(|_| !window_opened()) {
-        Some(update) if config.general.auto_update => {
-            if let Err(error) = update.download_and_install(|_, _| {}, || {}).await {
-                eprintln!("norbanner-settings: actualización: {error}");
+        Some(release) if config.general.auto_update => {
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                updater::download_and_install(&release, |_, _| {}, || {})
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => start_shell_if_stopped(),
+                Ok(Err(error)) => eprintln!("norbanner-settings: actualización: {error}"),
+                Err(error) => eprintln!("norbanner-settings: actualización: {error}"),
             }
         }
-        Some(update) => {
-            let _ = shell_link::send(&format!("update available {}", update.version));
+        Some(release) => {
+            let _ = shell_link::send(&format!("update available {}", release.manifest.version));
         }
         None => {}
     }
@@ -556,6 +558,7 @@ fn main() {
         }))
         .manage(PendingUpdate::default())
         .setup(move |app| {
+            updater::recover();
             if install {
                 tauri::async_runtime::spawn(install_now(app.handle().clone()));
             } else if background {

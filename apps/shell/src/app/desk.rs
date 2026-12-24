@@ -92,6 +92,7 @@ impl App {
         }
         self.keep_desks_low();
         self.follow_screen_layout();
+        self.reconcile_widget_screens();
         for desk in &mut self.desks {
             desk.check_covered();
             desk.dirty = true;
@@ -262,28 +263,28 @@ impl App {
         Rect::new(left, top, right - left, bottom - top)
     }
 
-    pub(super) fn widget_cells(
-        &self,
-        desk: &DesktopLayer,
-        work: Rect,
-        cols: u32,
-        rows: u32,
-    ) -> Vec<bool> {
-        let (bounds, safe) = self.widget_space(desk);
+    pub(super) fn widget_cells(&self, i: usize, work: Rect, cols: u32, rows: u32) -> Vec<bool> {
+        let number = self.desk_number(i);
+        let (bounds, safe) = self.widget_space(&self.desks[i]);
         let rects: Vec<Rect> = self
             .config
             .desktop
             .widgets
             .iter()
-            .filter(|w| w.screen == 0)
+            .filter(|w| w.screen == number)
             .map(|w| widgets::rect_of(w, bounds, safe))
             .collect();
         widgets::blocked_cells((work.x, work.y), cols, rows, &rects)
     }
 
+    /// Saves where the desktop items are: their cells and their monitors.
     pub(super) fn save_icon_cells(&mut self) {
         let cells = self.config.desktop.icon_cells.clone();
-        self.save_config(|c| c.desktop.icon_cells = cells);
+        let screens = self.config.desktop.icon_screens.clone();
+        self.save_config(|c| {
+            c.desktop.icon_cells = cells;
+            c.desktop.icon_screens = screens;
+        });
     }
 
     /// Reads Claude Code's logs on a worker (only what is new since the
@@ -528,6 +529,76 @@ impl App {
         order.iter().position(|&i| i == index).unwrap_or(0) as u32
     }
 
+    /// The monitor a layer shows, by its name: empty for the main one, so
+    /// that a setting saved before monitors had names still means the main.
+    pub(super) fn screen_key(&self, index: usize) -> String {
+        if self.desk_number(index) == 0 {
+            String::new()
+        } else {
+            self.desks[index].name.clone()
+        }
+    }
+
+    /// The layer of the monitor `key` (empty: the main one), if it is here.
+    pub(super) fn desk_of_key(&self, key: &str) -> Option<usize> {
+        (0..self.desks.len()).find(|&index| self.screen_key(index) == key)
+    }
+
+    /// Where a desktop item is: its monitor (empty: the main one), and whether
+    /// the monitor it was left on is unplugged now. Such an item is shown on
+    /// the main screen and keeps its entry until that monitor is back.
+    pub(super) fn item_place(&self, id: &str) -> (String, bool) {
+        match self.config.desktop.icon_screens.get(&id.to_lowercase()) {
+            Some(key) if !key.is_empty() => {
+                if self.desk_of_key(key).is_some() {
+                    (key.clone(), false)
+                } else {
+                    (String::new(), true)
+                }
+            }
+            _ => (String::new(), false),
+        }
+    }
+
+    /// The layer under the pointer right now, and the pointer on it in
+    /// logical pixels: where a drag is dropped, even when it has left the
+    /// layer it began on.
+    pub(super) fn desk_at_cursor(&self) -> Option<(usize, (f32, f32))> {
+        let mut point = POINT::default();
+        // SAFETY: Writes the pointer position into a local.
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        self.desks.iter().enumerate().find_map(|(index, desk)| {
+            let r = &desk.rect;
+            let inside =
+                point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom;
+            inside.then(|| (index, desk.to_logical(point.x - r.left, point.y - r.top)))
+        })
+    }
+
+    /// Where a drop lands: the layer under the pointer, or the one the drag
+    /// began on when the pointer is over none.
+    pub(super) fn drop_target(&self, i: usize, at: (f32, f32)) -> (usize, (f32, f32)) {
+        self.desk_at_cursor().unwrap_or((i, at))
+    }
+
+    /// Points each widget at its monitor's screen number as it is now. A
+    /// widget whose monitor is unplugged is shown on the main screen and goes
+    /// back to its own when that monitor returns.
+    pub(super) fn reconcile_widget_screens(&mut self) {
+        let numbers: Vec<(String, u32)> = (0..self.desks.len())
+            .map(|index| (self.screen_key(index), self.desk_number(index)))
+            .collect();
+        for widget in &mut self.config.desktop.widgets {
+            if widget.monitor.is_empty() {
+                continue;
+            }
+            widget.screen = numbers
+                .iter()
+                .find(|(key, _)| *key == widget.monitor)
+                .map_or(0, |(_, number)| *number);
+        }
+    }
+
     pub(super) fn desk_index(&self, hwnd: isize) -> Option<usize> {
         self.desks.iter().position(|d| d.id() == hwnd)
     }
@@ -626,13 +697,10 @@ impl App {
         if !drawn.contains(&true) {
             return;
         }
-        let icon_sets: Vec<(Vec<DeskIcon>, Vec<widgets::Fence>)> = self
-            .desks
-            .iter()
-            .enumerate()
-            .map(|(i, desk)| {
-                if drawn[i] && numbers[i] == 0 {
-                    self.icon_layout(desk)
+        let icon_sets: Vec<(Vec<DeskIcon>, Vec<widgets::Fence>)> = (0..self.desks.len())
+            .map(|i| {
+                if drawn[i] {
+                    self.icon_layout(i)
                 } else {
                     (Vec::new(), Vec::new())
                 }
@@ -663,23 +731,42 @@ impl App {
             .as_ref()
             .map(|(id, since)| (id.clone(), 1.0 - fade(since)));
         let dragged_icon = self.desk_icon_drag.clone().filter(|d| d.moved);
+        // Over another screen, the dragged items show where they would land.
+        let cursor_target = self.desk_at_cursor();
+        let ghost_sets: Vec<Option<Vec<DeskIcon>>> = (0..self.desks.len())
+            .map(|i| match (&dragged_icon, cursor_target) {
+                (Some(drag), Some((target, at))) if target == i && drag.layer != i && drawn[i] => {
+                    Some(self.ghost_icons(drag, i, at))
+                }
+                _ => None,
+            })
+            .collect();
         for (i, desk) in self.desks.iter_mut().enumerate() {
             if !drawn[i] {
                 continue;
             }
             let (icons, fences) = &icon_sets[i];
             let band = bands[i];
-            // Dragged items follow the pointer together.
-            let dragged = dragged_icon.as_ref().and_then(|drag| {
-                let (px, py) = desk.pointer?;
-                let moving: Vec<usize> = icons
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, icon)| drag.ids.contains(&icon.id))
-                    .map(|(n, _)| n)
-                    .collect();
-                Some((moving, (px - drag.from.0, py - drag.from.1)))
-            });
+            // Dragged items follow the pointer together; over this screen from
+            // another, the ghosts they would make here are drawn instead.
+            let mut shown: Vec<DeskIcon> = icons.clone();
+            let dragged = match ghost_sets[i].clone() {
+                Some(ghosts) => {
+                    let first = shown.len();
+                    shown.extend(ghosts);
+                    Some(((first..shown.len()).collect::<Vec<usize>>(), (0.0, 0.0)))
+                }
+                None => dragged_icon.as_ref().and_then(|drag| {
+                    let (px, py) = desk.pointer?;
+                    let moving: Vec<usize> = icons
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, icon)| drag.ids.contains(&icon.id))
+                        .map(|(n, _)| n)
+                        .collect();
+                    Some((moving, (px - drag.from.0, py - drag.from.1)))
+                }),
+            };
             desk.dirty = false;
             let tokens = Tokens::for_scale(&self.config, desk.scale);
             let bounds = desk.bounds();
@@ -713,7 +800,7 @@ impl App {
                     &config.desktop.widgets,
                     view,
                     widgets::DeskExtras {
-                        icons,
+                        icons: &shown,
                         fences,
                         band,
                         dragged,
@@ -986,12 +1073,13 @@ impl App {
             self.mark_desks_dirty();
             return;
         }
-        if self.drop_fence() {
+        if self.drop_fence(i, (lx, ly)) {
             return;
         }
         if let Some(drag) = self.desk_icon_drag.take() {
             if drag.moved {
-                self.drop_icons(i, &drag, (lx, ly));
+                let (j, at) = self.drop_target(i, (lx, ly));
+                self.drop_icons(j, &drag, at);
             } else {
                 self.click_icon(&drag.anchor);
             }
@@ -1441,11 +1529,19 @@ impl App {
         );
     }
 
-    /// After a move or resize: a widget that ended up on another moves to
-    /// the nearest free place (or, resized, goes back to its size).
+    /// After a move or resize: a widget dropped on another monitor goes there;
+    /// one that ended up on another widget moves to the nearest free place (or,
+    /// resized, goes back to its size).
     fn settle_widget(&mut self, i: usize, drag: Drag) {
+        if drag.grab == Grab::Move
+            && let Some((j, pointer)) = self.desk_at_cursor().filter(|(j, _)| *j != i)
+        {
+            self.move_widget_to(drag.widget, j, pointer, &drag);
+            return;
+        }
         let (bounds, safe) = self.widget_space(&self.desks[i]);
         let number = self.desk_number(i);
+        let key = self.screen_key(i);
         let others: Vec<Rect> = self
             .config
             .desktop
@@ -1458,6 +1554,7 @@ impl App {
         let Some(widget) = self.config.desktop.widgets.get_mut(drag.widget) else {
             return;
         };
+        widget.monitor = key;
         let r = widgets::rect_of(widget, bounds, safe);
         if !widgets::overlaps(r, &others) {
             return;
@@ -1476,6 +1573,43 @@ impl App {
         self.desks[i].dirty = true;
     }
 
+    /// Moves a widget dropped on screen `j` there, keeping the grab point under
+    /// the pointer and finding it room.
+    fn move_widget_to(&mut self, index: usize, j: usize, pointer: (f32, f32), drag: &Drag) {
+        let (bounds, safe) = self.widget_space(&self.desks[j]);
+        let number = self.desk_number(j);
+        let key = self.screen_key(j);
+        let others: Vec<Rect> = self
+            .config
+            .desktop
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(n, w)| *n != index && w.screen == number)
+            .map(|(_, w)| widgets::rect_of(w, bounds, safe))
+            .collect();
+        let Some(widget) = self.config.desktop.widgets.get(index) else {
+            return;
+        };
+        let w = widget.width.min(safe.w);
+        let h = widget.height.min(safe.h);
+        let want = Rect::new(
+            pointer.0 - (drag.from.0 - drag.start.x),
+            pointer.1 - (drag.from.1 - drag.start.y),
+            w,
+            h,
+        );
+        let spot = widgets::free_spot(want, safe, &others).unwrap_or(want);
+        let x = spot.x.clamp(safe.x, (safe.right() - w).max(safe.x));
+        let y = spot.y.clamp(safe.y, (safe.bottom() - h).max(safe.y));
+        if let Some(widget) = self.config.desktop.widgets.get_mut(index) {
+            widget.x = x / bounds.w;
+            widget.y = y / bounds.h;
+            widget.screen = number;
+            widget.monitor = key;
+        }
+        self.mark_desks_dirty();
+    }
     pub(super) fn desk_perform(&mut self, action: Desk) {
         match action {
             Desk::Edit(on) => {

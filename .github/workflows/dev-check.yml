@@ -1,0 +1,75 @@
+# JAYU OS — development check (Linux, cheap).
+#
+# Runs on pushes to development branches. It does NOT build the Windows
+# installer: that is `build-windows-x64.yml`, started by hand or on main.
+# Covers what can run on Linux: formatting, Clippy and tests of the portable
+# crates, and the settings UI's tests and production build.
+#
+# Security posture: read-only token, actions pinned to commit SHAs, lock
+# files enforced, install scripts not run, no secrets.
+
+name: dev-check
+
+on:
+  push:
+    branches: ['feature/**']
+    paths-ignore:
+      - '**.md'
+      - 'assets/**'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run still in progress.
+concurrency:
+  group: dev-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Portable checks (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo registry, git and build outputs
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          key: dev-check-linux
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Lint portable crates (warnings are errors)
+        run: >-
+          cargo clippy --locked --all-targets
+          -p norbanner-core -p norbanner-config -p norbanner-theme -p norbanner-orion -p norbanner-update
+          -- -D warnings
+
+      - name: Tests of portable crates
+        run: cargo test --locked -p norbanner-core -p norbanner-config -p norbanner-theme -p norbanner-orion -p norbanner-update
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/settings/pnpm-lock.yaml
+
+      - name: Settings UI — install (no install scripts), test, build
+        working-directory: apps/settings
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm test
+          pnpm build

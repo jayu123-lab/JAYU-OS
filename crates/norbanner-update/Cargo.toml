@@ -1,0 +1,16 @@
+[package]
+name = "norbanner-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JAYU Update: verifies stable releases before anything is installed"
+
+[dependencies]
+ed25519-dalek = "3"
+sha2 = "0.11"
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+
+[lints]
+workspace = true

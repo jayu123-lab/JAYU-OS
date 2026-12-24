@@ -11,7 +11,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyStat
 
 use super::App;
 use crate::{
-    desktop::DesktopLayer,
     menu::Entry,
     modules::{
         categories::{DESK_GROUPS, DeskGroup, desk_group},
@@ -33,6 +32,9 @@ pub struct IconDrag {
     pub moved: bool,
     /// When it became a drag (the drop places fade in from then).
     pub since: Option<Instant>,
+    /// Where each item picked sits in cells, relative to the one grabbed, so
+    /// that they keep their shape wherever they are dropped.
+    pub rel: Vec<(String, (i64, i64))>,
 }
 
 /// A category box held by the pointer.
@@ -54,6 +56,21 @@ const FENCE_HEAD: f32 = 34.0;
 const FENCE_PAD: f32 = 8.0;
 const FENCE_GAP: f32 = 12.0;
 
+/// The key of a category box: the category alone on the main monitor, or the
+/// monitor's name and the category on another one.
+pub(super) fn fence_key(screen: &str, group: &str) -> String {
+    if screen.is_empty() {
+        group.to_string()
+    } else {
+        format!("{screen}|{group}")
+    }
+}
+
+/// The category a box key stands for.
+pub(super) fn group_of_fence(key: &str) -> &str {
+    key.rsplit('|').next().unwrap_or(key)
+}
+
 fn ctrl_held() -> bool {
     // SAFETY: Reads the keyboard state of this thread.
     unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 }
@@ -64,24 +81,34 @@ impl App {
         self.config.desktop.arrange == "categories"
     }
 
-    /// Where each item goes on the main screen, and the category boxes when
-    /// they are grouped.
-    pub(super) fn icon_layout(&self, desk: &DesktopLayer) -> (Vec<DeskIcon>, Vec<Fence>) {
+    /// Where each item goes on screen `i`, and the category boxes when they
+    /// are grouped: the items whose monitor this is. An item whose monitor is
+    /// unplugged shows on the main screen, without a saved cell there.
+    pub(super) fn icon_layout(&self, i: usize) -> (Vec<DeskIcon>, Vec<Fence>) {
         if !self.config.desktop.icons {
             return (Vec::new(), Vec::new());
         }
         let selected = |id: &str| self.desk_selected.iter().any(|s| s == id);
         if self.grouped() {
-            return self.fence_layout(desk, &selected);
+            return self.fence_layout(i, &selected);
         }
+        let desk = &self.desks[i];
         let work = self.icon_area(desk);
         let cols = (work.w / CELL.0).floor().max(1.0) as u32;
         let rows = (work.h / CELL.1).floor().max(1.0) as u32;
-        let blocked = self.widget_cells(desk, work, cols, rows);
-        let saved: Vec<Option<(u32, u32)>> = self
+        let blocked = self.widget_cells(i, work, cols, rows);
+        let key = self.screen_key(i);
+        let mine: Vec<&desktop_items::DesktopItem> = self
             .desk_items
             .iter()
+            .filter(|item| self.item_place(&item.id).0 == key)
+            .collect();
+        let saved: Vec<Option<(u32, u32)>> = mine
+            .iter()
             .map(|item| {
+                if self.item_place(&item.id).1 {
+                    return None;
+                }
                 self.config
                     .desktop
                     .icon_cells
@@ -90,8 +117,7 @@ impl App {
             })
             .collect();
         let cells = widgets::place_icons(cols, rows, &blocked, &saved);
-        let icons = self
-            .desk_items
+        let icons = mine
             .iter()
             .zip(cells)
             .filter_map(|(item, cell)| {
@@ -112,9 +138,12 @@ impl App {
     /// and across the screen around the widgets.
     fn fence_layout(
         &self,
-        desk: &DesktopLayer,
+        i: usize,
         selected: &dyn Fn(&str) -> bool,
     ) -> (Vec<DeskIcon>, Vec<Fence>) {
+        let desk = &self.desks[i];
+        let screen = self.screen_key(i);
+        let number = self.desk_number(i);
         let work = self.icon_area(desk);
         let (bounds, safe) = self.widget_space(desk);
         let mut taken: Vec<Rect> = self
@@ -122,7 +151,7 @@ impl App {
             .desktop
             .widgets
             .iter()
-            .filter(|w| w.screen == 0)
+            .filter(|w| w.screen == number)
             .map(|w| widgets::rect_of(w, bounds, safe))
             .collect();
         // Each group's members and box size.
@@ -139,7 +168,10 @@ impl App {
                 let members: Vec<_> = self
                     .desk_items
                     .iter()
-                    .filter(|item| desk_group(item, &self.config.desktop.icon_categories) == group)
+                    .filter(|item| {
+                        desk_group(item, &self.config.desktop.icon_categories) == group
+                            && self.item_place(&item.id).0 == screen
+                    })
                     .collect();
                 if members.is_empty() {
                     return None;
@@ -148,7 +180,7 @@ impl App {
                     .config
                     .desktop
                     .fences
-                    .get(group.key())
+                    .get(&fence_key(&screen, group.key()))
                     .cloned()
                     .unwrap_or_default();
                 let n = members.len();
@@ -250,7 +282,7 @@ impl App {
                 rect,
                 title: g.group.label().to_string(),
                 glyph: g.group.glyph(),
-                key: g.group.key(),
+                key: fence_key(&screen, g.group.key()),
                 count: g.members.len(),
                 collapsed: g.setting.collapsed,
             });
@@ -305,18 +337,61 @@ impl App {
         true
     }
 
-    /// Lets go of a box: it stays where it was dropped.
-    pub(super) fn drop_fence(&mut self) -> bool {
+    /// Lets go of a box: it stays where it was dropped. Dropped on another
+    /// monitor, it and its items go there.
+    pub(super) fn drop_fence(&mut self, i: usize, at: (f32, f32)) -> bool {
         let Some(drag) = self.desk_fence_drag.take() else {
             return false;
         };
         if drag.moved {
-            self.save_fences();
+            let (j, pointer) = self.drop_target(i, at);
+            if j == i {
+                self.save_fences();
+            } else {
+                self.move_box_to(&drag, j, pointer);
+            }
         }
         self.mark_desks_dirty();
         true
     }
 
+    /// Moves a category box and the items in it to screen `j`, keeping the
+    /// grab point under the pointer there.
+    fn move_box_to(&mut self, drag: &FenceDrag, j: usize, pointer: (f32, f32)) {
+        let group = group_of_fence(&drag.key).to_string();
+        let source = drag
+            .key
+            .rsplit_once('|')
+            .map_or(String::new(), |(screen, _)| screen.to_string());
+        let members: Vec<String> = self
+            .desk_items
+            .iter()
+            .filter(|item| self.item_place(&item.id).0 == source)
+            .filter(|item| {
+                desk_group(item, &self.config.desktop.icon_categories).key() == group.as_str()
+            })
+            .map(|item| item.id.clone())
+            .collect();
+        self.put_items_on_screen(&members, j);
+        let bounds = self.desks[j].bounds();
+        let snap = |v: f32| (v / widgets::GRID).round() * widgets::GRID;
+        let x = snap(pointer.0 - (drag.from.0 - drag.start.x))
+            .clamp(0.0, (bounds.w - drag.start.w).max(0.0));
+        let y = snap(pointer.1 - (drag.from.1 - drag.start.y))
+            .clamp(0.0, (bounds.h - drag.start.h).max(0.0));
+        let mut setting = self
+            .config
+            .desktop
+            .fences
+            .remove(&drag.key)
+            .unwrap_or_default();
+        setting.x = x / bounds.w;
+        setting.y = y / bounds.h;
+        let key = fence_key(&self.screen_key(j), &group);
+        self.config.desktop.fences.insert(key, setting);
+        self.save_icon_cells();
+        self.save_fences();
+    }
     fn edit_fence(&mut self, key: &str, change: impl FnOnce(&mut FenceSetting)) {
         change(
             self.config
@@ -334,21 +409,17 @@ impl App {
         self.save_config(|c| c.desktop.fences = fences);
     }
 
-    /// Where dragged items could land on layer `i` (free cells, as boxes)
-    /// and where they will (the cells under them), or the category box
-    /// under the pointer when grouped.
+    /// Where dragged items could land on screen `i`: the free cells, and the
+    /// cells they will take while the pointer is over this screen. Or the
+    /// category box under the pointer when grouped.
     pub(super) fn drop_places(&self, i: usize) -> (Vec<Rect>, Vec<Rect>, Option<String>, f32) {
-        let Some(drag) = self
-            .desk_icon_drag
-            .as_ref()
-            .filter(|d| d.moved && d.layer == i)
-        else {
+        let Some(drag) = self.desk_icon_drag.as_ref().filter(|d| d.moved) else {
             return (Vec::new(), Vec::new(), None, 0.0);
         };
         let fade = drag.since.map_or(1.0, |since| {
             (since.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0)
         });
-        let Some(pointer) = self.desks[i].pointer else {
+        let Some((_, pointer)) = self.desk_at_cursor().filter(|(target, _)| *target == i) else {
             return (Vec::new(), Vec::new(), None, fade);
         };
         if self.grouped() {
@@ -363,7 +434,7 @@ impl App {
         let cols = (work.w / CELL.0).floor().max(1.0) as u32;
         let rows = (work.h / CELL.1).floor().max(1.0) as u32;
         let mut free: Vec<bool> = self
-            .widget_cells(&self.desks[i], work, cols, rows)
+            .widget_cells(i, work, cols, rows)
             .iter()
             .map(|b| !b)
             .collect();
@@ -373,10 +444,12 @@ impl App {
                 ((r.y - work.y) / CELL.1).round().max(0.0) as i64,
             )
         };
-        let icons = &self.desks[i].icons;
-        for (id, r) in icons {
+        for (id, r) in &self.desks[i].icons {
+            if drag.ids.contains(id) {
+                continue;
+            }
             let (c, row) = cell_of(r);
-            if !drag.ids.contains(id) && c < i64::from(cols) && row < i64::from(rows) {
+            if c < i64::from(cols) && row < i64::from(rows) {
                 free[(c as u32 * rows + row as u32) as usize] = false;
             }
         }
@@ -384,29 +457,61 @@ impl App {
             .filter(|&n| free[n as usize])
             .map(|n| cell_rect(work, n / rows, n % rows))
             .collect();
-        let anchor = icons
-            .iter()
-            .find(|(id, _)| *id == drag.anchor)
-            .map(|(_, r)| cell_of(r));
-        let mut targets = Vec::new();
-        if let Some(anchor) = anchor {
-            let at = (
-                (((pointer.0 - work.x) / CELL.0).floor() as i64).clamp(0, i64::from(cols) - 1),
-                (((pointer.1 - work.y) / CELL.1).floor() as i64).clamp(0, i64::from(rows) - 1),
-            );
-            let delta = (at.0 - anchor.0, at.1 - anchor.1);
-            for (id, r) in icons {
-                if drag.ids.contains(id) {
-                    let (c, row) = cell_of(r);
-                    let c = (c + delta.0).clamp(0, i64::from(cols) - 1) as u32;
-                    let row = (row + delta.1).clamp(0, i64::from(rows) - 1) as u32;
-                    targets.push(cell_rect(work, c, row));
-                }
-            }
-        }
+        let targets = self
+            .landing_cells(drag, i, pointer)
+            .into_iter()
+            .map(|(_, (c, r))| cell_rect(work, c, r))
+            .collect();
         (slots, targets, None, fade)
     }
 
+    /// Where each dragged item lands on screen `i` when dropped at `at`: the
+    /// grabbed item takes the cell under the pointer, the others keep their
+    /// shape around it, and every one stays on the screen.
+    fn landing_cells(
+        &self,
+        drag: &IconDrag,
+        i: usize,
+        at: (f32, f32),
+    ) -> Vec<(String, (u32, u32))> {
+        let work = self.icon_area(&self.desks[i]);
+        let cols = (work.w / CELL.0).floor().max(1.0) as i64;
+        let rows = (work.h / CELL.1).floor().max(1.0) as i64;
+        let anchor = (
+            (((at.0 - work.x) / CELL.0).floor() as i64).clamp(0, cols - 1),
+            (((at.1 - work.y) / CELL.1).floor() as i64).clamp(0, rows - 1),
+        );
+        drag.rel
+            .iter()
+            .map(|(id, (dc, dr))| {
+                let c = (anchor.0 + dc).clamp(0, cols - 1) as u32;
+                let r = (anchor.1 + dr).clamp(0, rows - 1) as u32;
+                (id.clone(), (c, r))
+            })
+            .collect()
+    }
+
+    /// The dragged items as they would land on screen `i`, drawn there while
+    /// the pointer is over it (nothing when grouped: a box takes them whole).
+    pub(super) fn ghost_icons(&self, drag: &IconDrag, i: usize, at: (f32, f32)) -> Vec<DeskIcon> {
+        if self.grouped() {
+            return Vec::new();
+        }
+        let work = self.icon_area(&self.desks[i]);
+        self.landing_cells(drag, i, at)
+            .into_iter()
+            .map(|(id, (c, r))| {
+                let item = self.desk_items.iter().find(|item| item.id == id);
+                DeskIcon {
+                    name: item.map(|item| item.name.clone()).unwrap_or_default(),
+                    folder: item.is_some_and(|item| item.kind == desktop_items::Kind::Folder),
+                    rect: cell_rect(work, c, r),
+                    selected: true,
+                    id,
+                }
+            })
+            .collect()
+    }
     /// A box's menu: its columns, folding it, letting the shell place it
     /// again, and how the desktop is organized.
     pub(super) fn fence_menu(&mut self, i: usize, key: &str, at: (i32, i32)) {
@@ -479,15 +584,41 @@ impl App {
         }
         self.mark_desks_dirty();
         if self.desk_selected.contains(&id) {
+            let ids = self.desk_selected.clone();
+            let rel = self.cell_offsets(i, &id, &ids);
             self.desk_icon_drag = Some(IconDrag {
                 anchor: id,
-                ids: self.desk_selected.clone(),
+                ids,
                 layer: i,
                 from: at,
                 moved: false,
                 since: None,
+                rel,
             });
         }
+    }
+
+    /// Where each picked item sits in cells, relative to the one grabbed.
+    fn cell_offsets(&self, i: usize, anchor: &str, ids: &[String]) -> Vec<(String, (i64, i64))> {
+        let work = self.icon_area(&self.desks[i]);
+        let cell = |id: &str| {
+            self.desks[i]
+                .icons
+                .iter()
+                .find(|(n, _)| n.as_str() == id)
+                .map(|(_, r)| {
+                    (
+                        ((r.x - work.x) / CELL.0).round() as i64,
+                        ((r.y - work.y) / CELL.1).round() as i64,
+                    )
+                })
+        };
+        let Some(origin) = cell(anchor) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| cell(id).map(|(c, r)| (id.clone(), (c - origin.0, r - origin.1))))
+            .collect()
     }
 
     /// A press on bare desktop: clears the selection (unless Ctrl) and
@@ -558,8 +689,9 @@ impl App {
         }
     }
 
-    /// Drops the dragged items: in a category box, they take its category;
-    /// placed freely, they keep their arrangement around the item grabbed.
+    /// Drops the dragged items on screen `i` at `at`: in a category box they
+    /// take its category and its monitor; placed freely, they keep their
+    /// shape around the item grabbed, on this screen's monitor.
     pub(super) fn drop_icons(&mut self, i: usize, drag: &IconDrag, at: (f32, f32)) {
         if self.grouped() {
             let fence = self.desks[i]
@@ -568,7 +700,9 @@ impl App {
                 .find(|(_, r)| r.contains(at.0, at.1))
                 .map(|(key, _)| key.clone());
             if let Some(key) = fence {
-                self.set_category(&drag.ids, Some(&key));
+                let group = group_of_fence(&key).to_string();
+                self.put_items_on_screen(&drag.ids, i);
+                self.set_category(&drag.ids, Some(group.as_str()));
             }
             return;
         }
@@ -581,56 +715,26 @@ impl App {
                 ((r.y - work.y) / CELL.1).round().max(0.0) as i64,
             )
         };
-        let current: Vec<(String, Rect)> = self.desks[i].icons.clone();
-        let Some(anchor) = current
-            .iter()
-            .find(|(id, _)| *id == drag.anchor)
-            .map(|(_, r)| cell_of(r))
-        else {
-            return;
-        };
-        let target = (
-            (((at.0 - work.x) / CELL.0).floor() as i64).clamp(0, i64::from(cols) - 1),
-            (((at.1 - work.y) / CELL.1).floor() as i64).clamp(0, i64::from(rows) - 1),
-        );
-        let delta = (target.0 - anchor.0, target.1 - anchor.1);
-        // What stays put holds its cell; widgets hold theirs.
+        // What stays on this screen holds its cell; widgets hold theirs.
         let mut free: Vec<bool> = self
-            .widget_cells(&self.desks[i], work, cols, rows)
+            .widget_cells(i, work, cols, rows)
             .iter()
             .map(|b| !b)
             .collect();
-        let index = |c: i64, r: i64| (c as u32 * rows + r as u32) as usize;
-        for (id, r) in &current {
+        for (id, r) in &self.desks[i].icons {
             if !drag.ids.contains(id) {
-                let (c, r) = cell_of(r);
-                if c < i64::from(cols) && r < i64::from(rows) {
-                    free[index(c, r)] = false;
+                let (c, row) = cell_of(r);
+                if c < i64::from(cols) && row < i64::from(rows) {
+                    free[(c as u32 * rows + row as u32) as usize] = false;
                 }
             }
         }
-        let mut moving: Vec<(String, (i64, i64))> = current
-            .iter()
-            .filter(|(id, _)| drag.ids.contains(id))
-            .map(|(id, r)| (id.clone(), cell_of(r)))
-            .collect();
-        moving.sort_by_key(|(_, (c, r))| (*c, *r));
-        for (id, r) in &current {
-            let (c, row) = cell_of(r);
-            self.config
-                .desktop
-                .icon_cells
-                .insert(id.to_lowercase(), [c as u32, row as u32]);
-        }
-        for (id, (c, r)) in moving {
-            let want = (
-                (c + delta.0).clamp(0, i64::from(cols) - 1),
-                (r + delta.1).clamp(0, i64::from(rows) - 1),
-            );
-            let spot = if free[index(want.0, want.1)] {
-                Some((want.0 as u32, want.1 as u32))
+        let key = self.screen_key(i);
+        for (id, (c, r)) in self.landing_cells(drag, i, at) {
+            let spot = if free[(c * rows + r) as usize] {
+                Some((c, r))
             } else {
-                widgets::nearest_free((want.0 as u32, want.1 as u32), rows, &free)
+                widgets::nearest_free((c, r), rows, &free)
             };
             if let Some((c, r)) = spot {
                 free[(c * rows + r) as usize] = false;
@@ -638,12 +742,35 @@ impl App {
                     .desktop
                     .icon_cells
                     .insert(id.to_lowercase(), [c, r]);
+                self.put_on_screen(&id, &key);
             }
         }
         self.save_icon_cells();
         self.mark_desks_dirty();
     }
 
+    /// Puts one item on the monitor `key` (empty: the main one).
+    fn put_on_screen(&mut self, id: &str, key: &str) {
+        let lower = id.to_lowercase();
+        if key.is_empty() {
+            self.config.desktop.icon_screens.remove(&lower);
+        } else {
+            self.config
+                .desktop
+                .icon_screens
+                .insert(lower, key.to_string());
+        }
+    }
+
+    /// Puts items on screen `i`'s monitor, keeping their cells where they
+    /// are. Saves the monitors with the cells.
+    fn put_items_on_screen(&mut self, ids: &[String], i: usize) {
+        let key = self.screen_key(i);
+        for id in ids {
+            self.put_on_screen(id, &key);
+        }
+        self.save_icon_cells();
+    }
     /// Gives items a category (`None`: back to the guessed one).
     fn set_category(&mut self, ids: &[String], key: Option<&str>) {
         for id in ids {
@@ -691,12 +818,20 @@ impl App {
         let Some(main) = (0..self.desks.len()).find(|&i| self.desk_number(i) == 0) else {
             return;
         };
+        // Only the items on the main monitor are laid out: the others keep
+        // their places on theirs.
+        order.retain(|&n| self.item_place(&self.desk_items[n].id) == (String::new(), false));
         let work = self.icon_area(&self.desks[main]);
         let cols = (work.w / CELL.0).floor().max(1.0) as u32;
         let rows = (work.h / CELL.1).floor().max(1.0) as u32;
-        let blocked = self.widget_cells(&self.desks[main], work, cols, rows);
+        let blocked = self.widget_cells(main, work, cols, rows);
         let cells = widgets::place_icons(cols, rows, &blocked, &vec![None; order.len()]);
-        self.config.desktop.icon_cells.clear();
+        for &n in &order {
+            self.config
+                .desktop
+                .icon_cells
+                .remove(&self.desk_items[n].id.to_lowercase());
+        }
         for (slot, &n) in order.iter().enumerate() {
             if let Some((c, r)) = cells[slot] {
                 self.config

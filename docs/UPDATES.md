@@ -1,25 +1,62 @@
 # Actualizaciones de JAYU OS — estado y procedimiento
 
 ## Estado actual
-- El actualizador está **desactivado**: `UPDATER_ENABLED = false` en `apps/settings/src-tauri/src/main.rs`.
-- El plugin `tauri-plugin-updater` **no está registrado**. No hay clave pública ni endpoints en `tauri.conf.json`.
-- Ninguna función llama a `app.updater()` mientras la constante sea `false`. Nada se descarga ni se instala.
-- La arquitectura (`check_update`, `install_update`, `update_in_background`) se conserva para el actualizador propio.
+- Las actualizaciones vienen solo de `jayu123-lab/JAYU-OS` (GitHub Releases).
+- La clave pública de publicación (`RELEASE_PUBLIC_KEY` en
+  `apps/settings/src-tauri/src/updater.rs`) está **vacía**. Mientras lo esté:
+  no sale ninguna petición de red y las comprobaciones devuelven un error, nunca
+  "actualizado".
+- `tauri-plugin-updater` ya no se usa. Nada depende de los servidores de Norbanner.
+- La instalación automática es opcional (`auto_update` en la configuración).
+  Si está desactivada, solo se avisa y el usuario decide.
 
-## Requisitos antes de activarlo
-1. Repositorio de releases propio (GitHub Releases) con su URL en `tauri.conf.json`.
-2. Par de claves de firma **generado por el propietario**, fuera del repositorio:
-   ```powershell
-   pnpm tauri signer generate -w "$env:USERPROFILE\.jayu-os\updater.key"
-   ```
-   La contraseña la elige el propietario. La clave privada nunca va al código fuente, al ZIP ni al repositorio.
-3. Clave pública en `plugins.updater.pubkey`, y el plugin registrado de nuevo en `main.rs`.
-4. La clave privada, si se usa CI, va como secreto del repositorio privado (`TAURI_SIGNING_PRIVATE_KEY`). Decisión del propietario.
-5. Cambiar `UPDATER_ENABLED` a `true` solo después de probar una actualización real en una máquina virtual.
+## Verificación antes de instalar
+1. `manifest.json` lleva una firma Ed25519 válida (`manifest.json.sig`) hecha con la
+   clave privada de publicación. Solo la clave pública va en el programa.
+2. El manifiesto es del mismo tag de la release, su canal es `stable` y nombra
+   exactamente un instalador `-setup.exe` con nombre de archivo seguro.
+3. El tamaño y el SHA-256 del instalador coinciden con el manifiesto antes de ejecutarlo.
 
-## Requisitos de seguridad del actualizador (objetivo)
-- Verificación de firma minisign antes de instalar (el plugin la exige).
-- Verificación SHA-256 de cada artefacto publicado.
-- Sin instalación automática: la opción por defecto es avisar.
-- Conservación de la configuración del usuario y copia de la versión anterior para restaurarla.
+## Clave de publicación (una vez, en tu máquina; nunca en el repositorio)
+La clave privada es una semilla de 32 bytes escrita como 64 dígitos hexadecimales,
+guardada fuera del repositorio, por ejemplo en `C:\Users\<tú>\jayu-release-key.txt`.
+No la subas a GitHub, no la pongas en un ZIP ni en un artefacto.
+
+Genérala con cualquier herramienta que escriba 32 bytes aleatorios en hexadecimal, por ejemplo en PowerShell:
+
+    -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) }) | Set-Content C:\Users\<tú>\jayu-release-key.txt
+
+Después obtén la clave pública y pégala en `RELEASE_PUBLIC_KEY`:
+
+    cargo run -p norbanner-update --bin sign-release -- public C:\Users\<tú>\jayu-release-key.txt
+
+## Publicar una versión
+1. Compila el instalador (artefacto de CI `jayu-os-orion-win-x64`, archivo `*-setup.exe`).
+2. Crea `manifest.json` con el nombre que GitHub publicará (los espacios pasan a puntos):
+
+       cargo run -p norbanner-update --bin sign-release -- manifest 0.1.88 <instalador.exe> manifest.json
+
+3. Fírmalo:
+
+       cargo run -p norbanner-update --bin sign-release -- sign C:\Users\<tú>\jayu-release-key.txt manifest.json manifest.json.sig
+
+4. Crea el tag `v0.1.88` y la release con el instalador, `manifest.json` y
+   `manifest.json.sig`. La versión debe ser **mayor** que la instalada: la versión
+   actual del código es `0.1.87`, así que la primera release debe ser al menos `0.1.88`.
+
+## Repositorio privado
+Mientras el repositorio sea privado, la app necesita un token de solo lectura.
+Ejecuta una vez `scripts/store-update-token.ps1` en el PC: cifra el token para tu
+cuenta de Windows. El token nunca va al repositorio ni al chat.
+
+## Copia de seguridad y recuperación
+Antes de instalar se copia la carpeta de datos `%APPDATA%\JAYU OS` a
+`%APPDATA%\JAYU OS-update\backup`. Si el instalador falla, la copia se restaura.
+Si el proceso se interrumpe a mitad, el siguiente arranque de Ajustes la restaura.
+Al terminar bien, la copia se borra.
+
+## Pendiente (no implementado aún)
 - Historial de versiones y registro de cada instalación.
+- Prueba física de la instalación real sobre una versión instalada: comprobar que
+  el instalador NSIS, en modo silencioso, no cierra el propio proceso que lo lanza
+  (la comprobación `CheckIfAppIsRunning` de la plantilla no está verificada).

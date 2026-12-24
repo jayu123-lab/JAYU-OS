@@ -565,6 +565,99 @@ fn pick_among(
         .and_then(|group| best_in(group))
 }
 
+/// Words that name a different recording of a song. A lyric version whose
+/// tags differ from the playing song's is a different recording, so it is
+/// never used (a remix's lyrics are not the original's).
+const VERSION_TAGS: &[&str] = &[
+    "acoustic",
+    "cover",
+    "edit",
+    "instrumental",
+    "karaoke",
+    "live",
+    "remix",
+    "unplugged",
+];
+
+/// The version tags a title names, in a fixed order, matched as whole
+/// words ("Alive" does not name a live version).
+#[must_use]
+pub fn version_tags(title: &str) -> Vec<&'static str> {
+    let words: Vec<String> = title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect();
+    VERSION_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| words.iter().any(|word| word == tag))
+        .collect()
+}
+
+/// Whether a result's title names the same version as the playing song.
+#[must_use]
+pub fn same_version(playing: &str, found: &str) -> bool {
+    version_tags(playing) == version_tags(found)
+}
+
+/// A value for a URL query string: unreserved bytes stay, the rest is
+/// percent-encoded as UTF-8 bytes.
+#[must_use]
+pub fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 3);
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// A lyrics lookup that reached the service. Failing to reach it is not a
+/// variant: that case is an `Err`, so it can never be mistaken for "no
+/// lyrics". The empty cases stay apart because the UI shows them differently.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lookup {
+    /// Synced lyrics for this version of the song.
+    Synced(Vec<Line>),
+    /// The service says this version has no vocals.
+    Instrumental,
+    /// The service answered and has no version that fits the song.
+    NotFound,
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn names_versions_as_whole_words() {
+        assert_eq!(version_tags("Night Drive (Remix)"), vec!["remix"]);
+        assert_eq!(version_tags("Night Drive - Live at Wembley"), vec!["live"]);
+        assert!(version_tags("Alive").is_empty());
+        assert!(version_tags("Night Drive").is_empty());
+    }
+
+    #[test]
+    fn a_remix_is_not_the_original_and_back() {
+        assert!(!same_version("Night Drive", "Night Drive (Remix)"));
+        assert!(!same_version("Night Drive (Remix)", "Night Drive"));
+        assert!(same_version("Night Drive (Remix)", "Night Drive - Remix"));
+        assert!(same_version("Night Drive", "Night Drive (Official Video)"));
+    }
+
+    #[test]
+    fn encodes_query_values_as_utf8_bytes() {
+        assert_eq!(query_value("Málaga"), "M%C3%A1laga");
+        assert_eq!(query_value("a b&c"), "a%20b%26c");
+        assert_eq!(query_value("ok-_.~"), "ok-_.~");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -44,8 +44,9 @@ pub struct Fence {
     pub rect: Rect,
     pub title: String,
     pub glyph: char,
-    /// The category's key (see `DeskGroup::key`).
-    pub key: &'static str,
+    /// The box's key: its category (see `DeskGroup::key`), with the monitor's
+    /// name in front of it on a screen other than the main one.
+    pub key: String,
     pub count: usize,
     /// Only the title shows.
     pub collapsed: bool,
@@ -78,6 +79,7 @@ pub struct DeskExtras<'a> {
 pub const HOVER_TIME: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// One item of the Desktop folder as the desktop draws it.
+#[derive(Clone)]
 pub struct DeskIcon {
     pub id: String,
     pub name: String,
@@ -242,7 +244,7 @@ pub fn draw(
         draw_fence(ui, fence, bounds);
         if dragging {
             // Every box takes items; the one under the pointer glows.
-            let target = extras.drop_fence == Some(fence.key);
+            let target = extras.drop_fence == Some(fence.key.as_str());
             let f = extras.drop_fade;
             let (glow, fill) = if target { (0.65, 0.16) } else { (0.22, 0.04) };
             ui.p.glow(

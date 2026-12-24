@@ -100,7 +100,7 @@
   "dashboardHint": "从顶部边缘展开：时钟、日历、资源和媒体。",
   "dashboardSize": "大小",
   "lyricsIsland": "歌词岛",
-  "lyricsIslandHint": "在桌面顶部显示正在播放歌曲的同步歌词。本版本不在线查找歌词，因此该区域保持为空。",
+  "lyricsIslandHint": "在桌面顶部显示正在播放歌曲的同步歌词。只有在您允许后才会在线查找歌词（LRCLIB）；在此之前该区域保持为空。",
   "lyricsAnimation": "歌词动画",
   "mediaStyle": "音乐样式",
   "mediaFront": "封面",
@@ -177,12 +177,9 @@
   "saveError": "无法保存：{error}",
   "reset": "全部重置",
   "wallpaperNames": [
-    "太空冲浪者",
-    "樱花山谷",
-    "绯红神社",
-    "霓虹日落",
-    "粉色云朵",
-    "天空之岛"
+    "紫色星系",
+    "火山王国",
+    "丛林圣所"
   ],
   "barLogo": "标志",
   "barLogoHint": "显示在栏的顶部；最好使用无背景的 PNG。",
@@ -239,5 +236,11 @@
   "performanceBalanced": "均衡",
   "performanceVisual": "视觉",
   "neonFrame": "霓虹边框",
-  "neonFrameHint": "窗口周围的柔和光晕，取自正在播放歌曲的封面颜色，随音乐节拍跳动。"
+  "neonFrameHint": "窗口周围的柔和光晕，取自正在播放歌曲的封面颜色，随音乐节拍跳动。",
+  "lyricsOnline": "在线查找歌词",
+  "lyricsOnlineHint": "歌词来自 LRCLIB。开启之前不会发送任何内容。开启后只发送歌曲的标题、艺术家、专辑和时长，并且仅在歌词岛开启时发送。",
+  "weatherCity": "城市",
+  "weatherCityHint": "天气面板使用的城市，在 Open-Meteo 上搜索。更改之前默认为马拉加。",
+  "useFahrenheit": "使用华氏度",
+  "weatherCard": "天气"
 }

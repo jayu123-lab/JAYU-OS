@@ -2,7 +2,9 @@
 
 <img src="assets/brand/jayu-os-256.png" alt="Logo de JAYU OS" width="128">
 
-### Norbanner — un shell de bureau façon Caelestia pour Windows
+### JAYU OS — ORION Intelligence
+
+*Your desktop. Your universe. Your intelligence.*
 
   Un cadre autour de l'écran, une barre verticale et des panneaux qui sortent
   de ses bords, colorés avec Material You d'après votre fond d'écran.
@@ -11,9 +13,11 @@
 
 </div>
 
-![Norbanner sous Windows : la barre à gauche et, sur son propre bureau, une horloge, les paroles en direct et un widget de musique](assets/screenshots/norbanner-desktop.jpg)
+![JAYU OS sous Windows : le bureau au dragon et ses widgets](assets/screenshots/jayu-os-escritorio-dragon.jpg)
 
-Norbanner apporte l'allure et le comportement de
+**Statut.** Version précoce. Les tests sur un PC Windows réel restent à faire. En développement, pas encore disponible : déplacer icônes et dossiers entre écrans, la galerie de fonds, JAYU Update, ORION AI HUB et sa mémoire, ORION Voice, Google Calendar, JAYU News et SENTINEL.
+
+JAYU OS apporte l'allure et le comportement de
 [Caelestia](https://github.com/caelestia-dots/shell), le shell Quickshell pour
 Hyprland, à Windows 10 et 11. Il est écrit en Rust sur Direct3D,
 Direct2D et DirectComposition ; il partage le design de Caelestia, pas son code.
@@ -45,7 +49,7 @@ Fonctionnement et feuille de route : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md
 
 ## Son propre bureau
 
-Norbanner peut remplacer le bureau de Windows par le sien, dessiné sur le GPU
+JAYU OS peut remplacer le bureau de Windows par le sien, dessiné sur le GPU
 juste devant le fond d'écran (Paramètres → Panneaux → *Bureau*).
 
 - **Vos icônes, synchronisées** avec la disposition de Windows ; sélection
@@ -66,22 +70,18 @@ juste devant le fond d'écran (Paramètres → Panneaux → *Bureau*).
 
 <table>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/launcher.jpg" alt="Lanceur : applications épinglées et catégories"><br><sub>Lanceur : applications épinglées et catégories</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/dashboard.jpg" alt="Tableau de bord"><br><sub>Tableau de bord</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-lanzador.jpg" alt="Lanceur : applications épinglées et catégories"><br><sub>Lanceur : applications épinglées et catégories</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-reloj-y-musica.jpg" alt="Horloge, calendrier et musique"><br><sub>Horloge, calendrier et musique</sub></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-editor.jpg" alt="Éditeur du bureau et inspecteur"><br><sub>Éditeur du bureau et inspecteur</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/desktop-menu.jpg" alt="Menu du bureau avec les commandes de Windows"><br><sub>Menu du bureau avec les commandes de Windows</sub></td>
-</tr>
-<tr>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-style.png" alt="Paramètres : fond et couleurs"><br><sub>Paramètres : fond et couleurs</sub></td>
-<td width="50%" valign="top"><img src="assets/screenshots/settings-desktop.png" alt="Paramètres : le bureau"><br><sub>Paramètres : le bureau</sub></td>
+<td width="50%" valign="top"><img src="assets/screenshots/jayu-os-bosque-magico.jpg" alt="Bureau avec le fond de la forêt magique"><br><sub>Bureau avec le fond de la forêt magique</sub></td>
+<td width="50%"></td>
 </tr>
 </table>
 
 ## Installer
 
-**[Télécharger JAYU-OS-Setup.exe](https://github.com/OWNER/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
+**[Télécharger JAYU-OS-Setup.exe](https://github.com/jayu123-lab/JAYU-OS/releases/latest/download/JAYU-OS-Setup.exe)**
 (Windows 10 1903 ou ultérieur, ou Windows 11 ; 64 bits).
 
 ## Compiler
@@ -93,7 +93,7 @@ cd apps\settings; pnpm install; pnpm tauri dev
 
 ## Crédits
 
-Norbanner a été construit à partir de deux projets open source :
+JAYU OS est une bifurcation de Norbanner, construit à partir de deux projets open source :
 
 - **[Muelle](https://github.com/crafter-station/Muelle)** de Crafter Station
   et contributeurs (MIT) : la base de code Windows dont Norbanner est parti.

@@ -34,7 +34,7 @@ test("every language has exactly the English keys", () => {
     assert.equal(texts.variantNames.length, english.variantNames.length, file);
     assert.deepEqual(Object.keys(texts.entryNames).sort(), Object.keys(english.entryNames).sort(), file);
     assert.deepEqual(Object.keys(texts.statusNames).sort(), Object.keys(english.statusNames).sort(), file);
-    assert.equal(texts.wallpaperNames.length, 6, file);
+    assert.equal(texts.wallpaperNames.length, 3, file);
   }
 });
 

@@ -323,8 +323,11 @@ section!(
         /// Refresh interval of the resource meters, in milliseconds.
         resource_update_interval: u32 = 1000,
         /// A small island at the top shows the playing song's synced lyrics.
-        /// JAYU fork: online lookup is removed, so the island shows no lyrics.
         lyrics: bool = false,
+        /// The user has allowed looking lyrics up online on LRCLIB (lrclib.net).
+        /// Only the song's title, artist, album and length are sent, and only
+        /// while this is on. Off until the user turns it on in Settings.
+        lyrics_online_consent: bool = false,
         /// How the lyrics move: `sweep` (colour fills word by word), `word`
         /// (the word being sung stands out), `line` (whole lines slide in)
         /// or `fade` (lines fade into each other).
@@ -388,7 +391,8 @@ section!(Services {
     max_volume: f32 = 1.0,
     audio_increment: f32 = 0.05,
     brightness_increment: f32 = 0.1,
-    weather_location: String = String::new(),
+    /// City searched on Open-Meteo. Málaga until the user picks another one.
+    weather_location: String = "Málaga, Spain".to_string(),
     use_fahrenheit: bool = false,
 });
 
@@ -410,7 +414,13 @@ section!(
         /// Card behind it: `glass` (frosted wallpaper), `solid` or `none`.
         background: String = "glass".into(),
         /// Which screen: 0 is the main one, then the others left to right.
+        /// Kept as the screen's place at run time; `monitor` is what the
+        /// widget really belongs to.
         screen: u32 = 0,
+        /// The monitor it is on, by its Windows device name (for example
+        /// `\\.\DISPLAY2`). Empty is the main monitor. Unlike `screen`, it
+        /// does not change when the monitors are plugged in another order.
+        monitor: String = String::new(),
         /// Top-left corner as a fraction of the screen (0–1), so widgets keep
         /// their place when the resolution changes.
         x: f32 = 0.1,
@@ -748,6 +758,12 @@ section!(
         /// cell (column, row). Unknown items fill the first free cells; at
         /// first the layout comes from Windows' desktop.
         icon_cells: std::collections::BTreeMap<String, [u32; 2]> = std::collections::BTreeMap::new(),
+        /// The monitor of each desktop item that is not on the main one: its
+        /// id (lowercase) and the monitor's Windows device name. An item
+        /// missing here is on the main monitor, so older settings keep their
+        /// place. While that monitor is unplugged the item is shown on the
+        /// main one, without losing this entry.
+        icon_screens: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new(),
         /// How icons are laid out: `free` (where the user puts them) or
         /// `categories` (grouped in a box per category, placed by the shell).
         arrange: String = "free".into(),
@@ -1047,6 +1063,43 @@ mod tests {
         assert!(!config.general.check_updates);
         assert!(!config.general.auto_update);
         assert!(!config.dashboard.lyrics);
+    }
+
+    #[test]
+    fn lyrics_never_leave_the_pc_until_consented() {
+        let config = super::Config::default();
+        assert!(!config.dashboard.lyrics_online_consent);
+        assert!(!config.dashboard.lyrics);
+    }
+
+    #[test]
+    fn monitor_places_default_to_the_main_screen() {
+        // Settings written before monitors had identities still load, and
+        // everything they hold stays on the main screen.
+        let config = super::Config::default();
+        assert!(config.desktop.icon_screens.is_empty());
+        assert!(config.desktop.widgets.iter().all(|w| w.monitor.is_empty()));
+    }
+
+    #[test]
+    fn monitor_identity_survives_a_round_trip() {
+        let mut config = super::Config::default();
+        config.desktop.icon_screens.insert(
+            "c:\\users\\a\\desk\\game.lnk".into(),
+            r"\\.\DISPLAY2".into(),
+        );
+        config.desktop.widgets[0].monitor = r"\\.\DISPLAY3".into();
+        // A failed round trip leaves the defaults, and the asserts below fail.
+        let json = serde_json::to_string(&config).unwrap_or_default();
+        let back: super::Config = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(back.desktop.icon_screens, config.desktop.icon_screens);
+        assert_eq!(back.desktop.widgets[0].monitor, r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn weather_defaults_to_malaga() {
+        let config = super::Config::default();
+        assert_eq!(config.services.weather_location, "Málaga, Spain");
     }
 
     #[test]
