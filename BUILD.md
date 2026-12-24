@@ -6,7 +6,7 @@ El workflow `.github/workflows/build-windows-x64.yml` compila y prueba en un run
 
 1. Crea un repositorio **privado** nuevo (no uses el repositorio público del upstream).
 2. Sube el contenido de este ZIP (incluido `.github/`).
-3. Ve a **Actions → build-windows-x64 → Run workflow**.
+3. Ve a **Actions → build-windows-x64 → Run workflow** y elige en "Use workflow from" la rama que quieras compilar. El workflow no se lanza solo en ramas de desarrollo: solo a mano (`workflow_dispatch`) o con un push a `main`.
 4. Al terminar, descarga el artefacto `jayu-os-orion-win-x64`. Contiene:
    - `jayu-os.exe` (shell)
    - `jayu-os-settings.exe` (ajustes)
@@ -24,11 +24,11 @@ Compara los valores con `SHA256SUMS.txt`.
 
 El workflow no usa secretos, no firma los binarios y no publica nada. Solo tiene permiso de lectura sobre el repositorio.
 
-## 1b. Antes de compilar: sustituir el marcador OWNER (y regenerar el logotipo si quieres otro)
+## 1b. Antes de compilar: logotipo (opcional)
 
 El logotipo se genera con `python3 scripts/generate_brand.py` (Pillow, DejaVu Sans Bold). Es arte nuevo, no del proyecto original.
 
-Las URLs de "ver versiones" y de repositorio usan el marcador `OWNER/JAYU-OS` (`apps/settings/src-tauri/src/main.rs` y `tauri.bundle.conf.json`). Sustitúyelo por tu usuario de GitHub. No se ha elegido ningún nombre por ti.
+Las URLs de "ver versiones" y de repositorio ya apuntan a `jayu123-lab/JAYU-OS` (`apps/settings/src-tauri/src/main.rs`). No hace falta sustituir ningún marcador.
 
 ## 2. Pasos que ejecuta el workflow
 
@@ -44,7 +44,15 @@ Si cualquier paso falla, el artefacto no se genera. Revisa el log del paso falli
 
 ## 3. Compilación local (opcional, Windows 10/11 x64)
 
-Requisitos: Rust 1.97.0 (fijado en `rust-toolchain.toml`), target `x86_64-pc-windows-msvc`, Visual Studio Build Tools (C++), Node.js 24 y pnpm 11.
+Requisitos: Rust 1.97.0 (fijado en `rust-toolchain.toml`), target `x86_64-pc-windows-msvc`, Node.js 24 y pnpm 11.
+
+Lo que sí hace falta de Visual Studio es el enlazador MSVC, que viene con las **Build Tools de Visual Studio 2022**, carga de trabajo **"Desarrollo para el escritorio con C++"** (`Microsoft.VisualStudio.Workload.VCTools`). Sin ella `cargo build` falla con `link.exe not found`. **Visual Studio Code no es necesario** para compilar.
+
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Comprueba que existe el enlazador con `where.exe link`.
 
 ```powershell
 cargo build --release --locked -p norbanner
@@ -58,9 +66,9 @@ cargo build --release --locked -p norbanner-settings
 
 Ejecuta estas compilaciones solo en una máquina virtual o en un equipo de pruebas, no en el equipo principal.
 
-## 4. Instalador NSIS (opcional, fase posterior)
+## 4. Instalador NSIS en local (opcional)
 
-`scripts/build-installer.ps1` y `pnpm tauri build` descargan herramientas de NSIS desde GitHub. No forman parte del workflow de fase 2. Para generarlo, ejecútalo en una máquina virtual y revisa antes el contenido de `apps/settings/src-tauri/installer/`.
+El instalador `JAYU-OS-Setup.exe` sí se genera en el workflow (paso 6 de la sección 2). Para generarlo en tu equipo, `pnpm tauri build --bundles nsis --config src-tauri/tauri.bundle.conf.json` descarga las herramientas de NSIS desde GitHub. Ejecútalo en una máquina virtual y revisa antes el contenido de `apps/settings/src-tauri/installer/`.
 
 ## 5. Pruebas
 
